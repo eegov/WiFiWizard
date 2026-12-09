@@ -1,8 +1,13 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/WifiWizard.Core/WifiWizard.Core.csproj" />
+    <Project Path="src/WifiWizard.Windows/WifiWizard.Windows.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/WifiWizard.Core.Tests/WifiWizard.Core.Tests.csproj" />
+    <Project Path="tests/WifiWizard.Windows.Tests/WifiWizard.Windows.Tests.csproj" />
+  </Folder>
+  <Folder Name="/tools/">
+    <Project Path="tools/WifiWizard.Probe/WifiWizard.Probe.csproj" />
   </Folder>
 </Solution>
