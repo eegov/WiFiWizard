@@ -44,6 +44,13 @@ Console.WriteLine($"Событий WLAN-AutoConfig за 3 дня: {ev.Count}, с
 var last = WlanEventInterpreter.LastFailure(ev, ProfileTarget.UstuSsid, interfaces.FirstOrDefault()?.Id ?? Guid.Empty, since);
 Console.WriteLine($"Последняя попытка USTU_CORP за 3 дня: {last?.Description ?? "нет"} (этап {last?.Stage?.ToString() ?? "неизвестен"})");
 
+using (var anchor = WifiWizard.Core.Trust.TrustAnchor.LoadUstuCa())
+{
+    var ca = await WifiWizard.Core.Trust.CaPublicationCheck.CheckAsync(new WifiWizard.Core.Trust.HttpCaPublicationSource(), anchor);
+    Console.WriteLine($"УЦ на сайте ({WifiWizard.Core.Trust.HttpCaPublicationSource.Address}): {ca.Status}, {ca.Message} SHA-256 {ca.PublishedSha256 ?? "нет"}");
+    Console.WriteLine($"Встроенный УЦ SHA-256 {Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(anchor.RawData))}");
+}
+
 static void Try(string what, Func<string> f)
 {
     try { Console.WriteLine($"  {what}: {f()}"); }
