@@ -26,9 +26,9 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
             _check = r;
             Show(Screens.Check(r, this));
         }
-        catch (Exception ex) when (gen == _generation)
+        catch (Exception ex)
         {
-            Show(Screens.Error("Проверка не выполнена", ex.Message, this));
+            if (gen == _generation) Show(Screens.Error("Проверка не выполнена", ex.Message, this));
         }
     }
 
@@ -49,27 +49,30 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
         var progress = new Progress<ConnectProgress>(p =>
         {
             if (gen != _generation) return;
-            view = p.Step switch
+            var next = p.Step switch
             {
                 ConnectStep.ProfileReady => view with { ProfileVersion = p.Detail ?? "—" },
                 ConnectStep.ConnectStarted => view with { StartedAt = p.Time },
                 ConnectStep.WaitingForIp => view with { SignedIn = true },
                 _ => view,
             };
+            // Экран перестраивается только при изменении: иначе нажатие «Отмены» может потеряться.
+            if (next == view) return;
+            view = next;
             Show(Screens.Connecting(view, this));
         });
         try
         {
             var token = _cts.Token;
-            var o = await Task.Run(() => wizard.ConnectAsync(adapter.Id, progress, token));
+            var o = await Task.Run(() => wizard.ConnectAsync(adapter.Id, progress, token), token);
             if (gen != _generation) return;
             _check = null; // профиль мог измениться: перед следующей попыткой проверить заново
             Show(Screens.Outcome(o, unstable: false, wizard.Target, rules, this));
         }
         catch (OperationCanceledException) { if (gen == _generation) Main(); }
-        catch (Exception ex) when (gen == _generation)
+        catch (Exception ex)
         {
-            Show(Screens.Error("Подключение прервано", ex.Message, this));
+            if (gen == _generation) Show(Screens.Error("Подключение прервано", ex.Message, this));
         }
     }
 
@@ -95,9 +98,9 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
             if (gen != _generation) return;
             Show(Screens.Outcome(o, unstable: true, wizard.Target, rules, this));
         }
-        catch (Exception ex) when (gen == _generation && ex is WlanException or InvalidOperationException or IOException)
+        catch (Exception ex)
         {
-            Show(Screens.Error("Диагностика не выполнена", ex.Message, this));
+            if (gen == _generation) Show(Screens.Error("Диагностика не выполнена", ex.Message, this));
         }
     }
 
@@ -114,9 +117,12 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
 
     public void Close()
     {
-        _cts?.Cancel();
+        CancelWork();
         close();
     }
+
+    /// <summary>Прекратить ожидание подключения (при закрытии окна любым способом).</summary>
+    public void CancelWork() => _cts?.Cancel();
 
     private void Show(WizardScreen s)
     {

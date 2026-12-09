@@ -141,7 +141,7 @@ public static class Screens
         {
             v.ProfileVersion is null
                 ? new(OrbKind.Unknown, "Профиль", "запись и сверка")
-                : new(OrbKind.Ok, v.ProfileWritten ? "Профиль записан и сверен" : "Профиль актуален", "версия " + v.ProfileVersion[..8]),
+                : new(OrbKind.Ok, v.ProfileWritten ? "Профиль записан и сверен" : "Профиль актуален", "версия " + v.ProfileVersion[..Math.Min(8, v.ProfileVersion.Length)]),
             v.StartedAt is { } t ? new(OrbKind.Ok, "Подключение запущено", t.ToString("HH:mm:ss", Ru)) : new(OrbKind.Unknown, "Подключение", ""),
             v.SignedIn ? new(OrbKind.Ok, "Вход в сеть", "выполнен")
                 : v.StartedAt is null ? new(OrbKind.Unknown, "Вход в сеть", "")

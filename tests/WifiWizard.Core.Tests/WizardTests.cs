@@ -51,6 +51,13 @@ public class WizardTests
                 Events, ip, Log, new FuzzyInferenceEngine(JsonRuleRepository.Default()), new StaticCa(() => Ca()), clock, Fast);
         }
 
+        /// <summary>Windows установила связь этой попытки: событие 8001 и состояние Connected.</summary>
+        public void ConnectOk(int signal)
+        {
+            Event(8001, 1, "ok");
+            Wlan.Connection = new("USTU_CORP", "USTU_CORP", signal, WlanInterfaceState.Connected);
+        }
+
         public void Event(int id, int secondsAfter, string conn, long? reason = null, long? error = null, long? eap = null) =>
             Events.Events.Add(new(id, Now.AddSeconds(secondsAfter), A, "USTU_CORP", conn, reason, error, eap));
     }
@@ -164,7 +171,7 @@ public class WizardTests
     public async Task Successful_connect_writes_profile_connects_and_logs()
     {
         var r = Campus();
-        r.Wlan.OnConnect = () => r.Wlan.Connection = new("USTU_CORP", "USTU_CORP", 71, WlanInterfaceState.Connected);
+        r.Wlan.OnConnect = () => r.ConnectOk(71);
         var steps = new List<ConnectStep>();
         var o = await r.Build().ConnectAsync(A, new SyncProgress(p => steps.Add(p.Step)));
         Assert.Equal(WizardOutcomeKind.Connected, o.Kind);
@@ -180,7 +187,7 @@ public class WizardTests
         var r = Campus();
         var w = r.Build();
         r.Wlan.Profiles["USTU_CORP"] = ProfileXmlBuilder.Build(w.Target);
-        r.Wlan.OnConnect = () => r.Wlan.Connection = new("USTU_CORP", "USTU_CORP", 71, WlanInterfaceState.Connected);
+        r.Wlan.OnConnect = () => r.ConnectOk(71);
         var o = await w.ConnectAsync(A);
         Assert.Equal(WizardOutcomeKind.Connected, o.Kind);
         Assert.Equal(0, r.Wlan.SetProfileCalls);
@@ -288,7 +295,7 @@ public class WizardTests
     {
         var r = Campus(80);
         r.Ip = false;
-        r.Wlan.OnConnect = () => r.Wlan.Connection = new("USTU_CORP", "USTU_CORP", 80, WlanInterfaceState.Connected);
+        r.Wlan.OnConnect = () => r.ConnectOk(80);
         var o = await r.Build().ConnectAsync(A);
         Assert.Equal(WizardOutcomeKind.Ranked, o.Kind);
         Assert.Equal(DiagnosticCheck.IpConfig, o.Diagnosis!.First!.Check);
@@ -305,12 +312,85 @@ public class WizardTests
     }
 
     [Fact]
-    public async Task Cancel_stops_waiting()
+    public async Task Cancel_stops_waiting_and_is_logged()
     {
         var r = Campus();
         using var cts = new CancellationTokenSource();
         r.Wlan.OnConnect = cts.Cancel;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => r.Build().ConnectAsync(A, null, cts.Token));
+        Assert.Equal(ConnectionWizard.Cancelled, r.Log.Records[^1].FailureDescription);
+    }
+
+    [Fact]
+    public async Task Cancel_before_start_writes_nothing()
+    {
+        var r = Campus();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => r.Build().ConnectAsync(A, null, cts.Token));
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task Existing_connection_is_not_taken_for_success()
+    {
+        // Связь со старым профилем была до нажатия; новая попытка ничем не закончилась.
+        var r = Campus();
+        r.Wlan.Connection = new("USTU_CORP", "USTU_CORP", 71, WlanInterfaceState.Connected);
+        var o = await r.Build().ConnectAsync(A);
+        Assert.NotEqual(WizardOutcomeKind.Connected, o.Kind);
+        Assert.DoesNotContain(r.Log.Records, x => x.Result == AttemptResult.Connected);
+    }
+
+    [Fact]
+    public async Task Connection_with_other_profile_is_not_success()
+    {
+        var r = Campus();
+        r.Wlan.OnConnect = () =>
+        {
+            r.Event(8001, 1, "ok");
+            r.Wlan.Connection = new("USTU_CORP", "USTU_CORP 2", 71, WlanInterfaceState.Connected);
+        };
+        var o = await r.Build().ConnectAsync(A);
+        Assert.NotEqual(WizardOutcomeKind.Connected, o.Kind);
+    }
+
+    [Fact]
+    public async Task Old_failure_is_not_blamed_on_new_attempt()
+    {
+        // Отказ сертификата пять минут назад, до записи профиля; новая попытка не дала событий.
+        var r = Campus();
+        r.Event(12011, -301, "old");
+        r.Event(12013, -300, "old", 0x50005, 0x80420300, 0x80090325);
+        var o = await r.Build().ConnectAsync(A);
+        Assert.NotEqual(WizardOutcomeKind.CertificateRejected, o.Kind);
+        Assert.Null(o.Failure);
+        Assert.Null(r.Log.Records[^1].FailureCode);
+    }
+
+    [Fact]
+    public async Task Failure_without_reason_ends_waiting()
+    {
+        var r = Campus(80);
+        r.Wlan.OnConnect = () => r.Event(8002, 1, "5");
+        var w = new ConnectionWizard(r.Wlan, new ProfileService(r.Wlan), new ObservationCollector(r.Wlan, r.Events, new DelegateIp(() => true), new FixedClock(Now)),
+            r.Events, new DelegateIp(() => true), r.Log, new FuzzyInferenceEngine(JsonRuleRepository.Default()), new StaticCa(() => []),
+            new FixedClock(Now), new(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(1)));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var o = await w.ConnectAsync(A);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10));
+        Assert.Contains("не определены", o.Failure!.Description);
+    }
+
+    [Fact]
+    public async Task Unreadable_profile_blocks_connect()
+    {
+        var r = Campus();
+        r.Wlan.ProfileReadError = WlanException.AccessDenied;
+        var c = await r.Build().CheckAsync();
+        Assert.False(c.CanConnect);
+        Assert.Contains(c.Items, i => i.Label == "Профиль USTU_CORP" && i.State == CheckState.Unknown);
     }
 
     // ---------- Связь рвётся ----------

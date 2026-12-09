@@ -4,7 +4,8 @@ using WifiWizard.Core.Diagnosis;
 namespace WifiWizard.Core.Wlan;
 
 /// <summary>Отказ последней попытки, определённый по событиям.</summary>
-public sealed record FailureInfo(FailureStage? Stage, string? Code, string Description);
+/// <param name="Pending">Попытка ещё не завершилась (Windows ждёт, например, ввода пароля): это не отказ.</param>
+public sealed record FailureInfo(FailureStage? Stage, string? Code, string Description, bool Pending = false);
 
 /// <summary>
 /// Толкование событий WLAN-AutoConfig (ТЗ п. 4.3). Версия 1: коды проверены в кампусе
@@ -110,14 +111,20 @@ public static class WlanEventInterpreter
             var code = failed.ReasonCode?.ToString(CultureInfo.InvariantCulture);
             if (!last.Any(e => e.Id == OneXStarted) && failed.ReasonCode is { } r && RadioFailureReasons.Contains(r))
                 return new(FailureStage.Radio, code, $"Не удалось установить радиосвязь (причина {code}).");
-            return new(null, code, $"Подключение не выполнено (причина {code}), этап не определён.");
+            return new(null, code, code is null
+                ? "Подключение не выполнено, причина и этап не определены."
+                : $"Подключение не выполнено (причина {code}), этап не определён.");
         }
 
         // Повторная аутентификация (12011/12012) или плановый 8003 уже установленной сессии: это не отказ.
         if (last.Any(e => e.Id is OneXSucceeded or Disconnected))
             return null;
-        return new(null, null, "Попытка подключения не завершена, этап не определён.");
+        return new(null, null, "Попытка подключения не завершена, этап не определён.", Pending: true);
     }
+
+    /// <summary>Есть ли событие 8001 (связь установлена) по этой сети и адаптеру не раньше since.</summary>
+    public static bool ConnectedSince(IReadOnlyList<WlanEvent> events, string ssid, Guid interfaceId, DateTimeOffset since) =>
+        events.Any(e => e.Id == Connected && e.Time >= since && Matches(e, ssid, interfaceId));
 
     /// <summary>Журнал может отдавать HRESULT как знаковое int32 (−2146893019 вместо 0x80090325).</summary>
     private static long? U32(long? v) => v & 0xFFFFFFFFL;

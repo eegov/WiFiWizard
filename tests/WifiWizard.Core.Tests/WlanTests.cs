@@ -195,7 +195,9 @@ internal sealed class FakeWlan : IWlanApi
     public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId) =>
         DenyQuery ? throw new WlanException("WlanGetAvailableNetworkList", WlanException.AccessDenied) : Networks;
 
-    public string? GetProfileXml(Guid interfaceId, string profileName) => Profiles.GetValueOrDefault(profileName);
+    public int? ProfileReadError { get; set; }
+    public string? GetProfileXml(Guid interfaceId, string profileName) =>
+        ProfileReadError is { } e ? throw new WlanException("WlanGetProfile", e) : Profiles.GetValueOrDefault(profileName);
 
     public void SetProfile(Guid interfaceId, string profileXml)
     {

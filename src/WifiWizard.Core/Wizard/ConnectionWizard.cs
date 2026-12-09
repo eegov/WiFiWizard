@@ -132,7 +132,12 @@ public sealed class ConnectionWizard(
                     _ => new(CheckState.Warning, "Профиль " + Target.ProfileName, "будет обновлён"),
                 });
             }
-            catch (WlanException ex) { notes.Add(ex.Message); }
+            catch (WlanException ex)
+            {
+                items.Add(new(CheckState.Unknown, "Профиль " + Target.ProfileName, "не прочитан"));
+                notes.Add(ex.Message);
+                Block("Windows не даёт прочитать профиль " + Target.ProfileName + ".");
+            }
         }
 
         var cert = TrustAnchor.CheckConfirmedServer(clock.GetLocalNow().DateTime);
@@ -165,7 +170,13 @@ public sealed class ConnectionWizard(
     /// </summary>
     public async Task<WizardOutcome> ConnectAsync(Guid interfaceId, IProgress<ConnectProgress>? progress = null, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var started = clock.GetLocalNow();
+        // Связь с USTU_CORP до нажатия: её нельзя принять за успех новой попытки.
+        WlanConnectionInfo? before = null;
+        try { before = wlan.GetCurrentConnection(interfaceId); } catch (WlanException) { }
+        var wasConnected = before is { State: WlanInterfaceState.Connected } && before.Ssid == Target.Ssid;
+
         var apply = profiles.Apply(interfaceId, Target);
         if (apply.Outcome is ApplyOutcome.NotApplied or ApplyOutcome.AppliedButRejected)
         {
@@ -179,6 +190,11 @@ public sealed class ConnectionWizard(
             log.Append(new(started, Target.Ssid, interfaceId, version, false, AttemptResult.ProfileApplied, null));
         progress?.Report(new(ConnectStep.ProfileReady, clock.GetLocalNow(), version));
 
+        if (ct.IsCancellationRequested)
+        {
+            log.Append(new(started, Target.Ssid, interfaceId, version, false, AttemptResult.Failed, null, Cancelled));
+            ct.ThrowIfCancellationRequested();
+        }
         try { wlan.Connect(interfaceId, Target.ProfileName); }
         catch (WlanException ex)
         {
@@ -188,40 +204,58 @@ public sealed class ConnectionWizard(
         progress?.Report(new(ConnectStep.ConnectStarted, clock.GetLocalNow()));
 
         FailureInfo? failure = null;
-        var polls = (int)Math.Ceiling(_t.ConnectTimeout / _t.Poll);
-        int? connectedAt = null;
-        var ipPolls = (int)Math.Ceiling(_t.IpTimeout / _t.Poll);
-        for (var i = 0; i < polls; i++)
+        // Сроки считаются по реальному времени: опрос журнала и WLAN сам занимает время.
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        TimeSpan? connectedAt = null;
+        try
         {
-            await Task.Delay(_t.Poll, ct).ConfigureAwait(false);
-
-            try
+            while (elapsed.Elapsed < _t.ConnectTimeout)
             {
-                var f = WlanEventInterpreter.LastFailure(events.Read(started.AddSeconds(-1)), Target.Ssid, interfaceId, started);
-                // «Попытка не завершена» (без кода и этапа) означает, что Windows ещё ждёт: продолжаем.
-                if (f is { Code: not null } or { Stage: not null }) { failure = f; break; }
-            }
-            catch (IOException) { }
+                await Task.Delay(_t.Poll, ct).ConfigureAwait(false);
 
-            WlanConnectionInfo? conn = null;
-            try { conn = wlan.GetCurrentConnection(interfaceId); } catch (WlanException) { }
-            if (conn is { State: WlanInterfaceState.Connected } && conn.Ssid == Target.Ssid)
-            {
-                if (ip.HasWorkingIpv4(interfaceId) == true)
+                bool? attemptConnected = null; // по журналу: была ли 8001 этой попытки (null: журнал не читается)
+                try
                 {
-                    log.Append(new(started, Target.Ssid, interfaceId, version, false, AttemptResult.Connected, null));
-                    return new(WizardOutcomeKind.Connected, ProfileVersion: version);
+                    var evs = events.Read(started.AddSeconds(-1));
+                    var f = WlanEventInterpreter.LastFailure(evs, Target.Ssid, interfaceId, started);
+                    if (f is { Pending: false }) { failure = f; break; }
+                    attemptConnected = WlanEventInterpreter.ConnectedSince(evs, Target.Ssid, interfaceId, started);
                 }
-                connectedAt ??= i;
-                progress?.Report(new(ConnectStep.WaitingForIp, clock.GetLocalNow()));
-                if (i - connectedAt >= ipPolls) break;
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+
+                WlanConnectionInfo? conn = null;
+                try { conn = wlan.GetCurrentConnection(interfaceId); } catch (WlanException) { }
+                // Успех только у связи этой попытки: событие 8001 после нажатия и наш профиль.
+                // Без журнала принимаем связь, только если до нажатия её не было.
+                var ours = conn is { State: WlanInterfaceState.Connected } && conn.Ssid == Target.Ssid
+                    && (conn.ProfileName is null || conn.ProfileName == Target.ProfileName)
+                    && (attemptConnected ?? !wasConnected);
+                if (ours)
+                {
+                    if (ip.HasWorkingIpv4(interfaceId) == true)
+                    {
+                        log.Append(new(started, Target.Ssid, interfaceId, version, false, AttemptResult.Connected, null));
+                        return new(WizardOutcomeKind.Connected, ProfileVersion: version);
+                    }
+                    connectedAt ??= elapsed.Elapsed;
+                    progress?.Report(new(ConnectStep.WaitingForIp, clock.GetLocalNow()));
+                    if (elapsed.Elapsed - connectedAt >= _t.IpTimeout) break;
+                }
+                else if (conn is { State: WlanInterfaceState.Authenticating or WlanInterfaceState.Associating or WlanInterfaceState.Discovering })
+                    progress?.Report(new(ConnectStep.Authenticating, clock.GetLocalNow()));
             }
-            else if (conn is { State: WlanInterfaceState.Authenticating or WlanInterfaceState.Associating or WlanInterfaceState.Discovering })
-                progress?.Report(new(ConnectStep.Authenticating, clock.GetLocalNow()));
+        }
+        catch (OperationCanceledException)
+        {
+            log.Append(new(started, Target.Ssid, interfaceId, version, false, AttemptResult.Failed, null, Cancelled));
+            throw;
         }
 
-        return Diagnose(interfaceId, started, version, AttemptResult.Failed, failure);
+        return Diagnose(interfaceId, started, version, AttemptResult.Failed, failure, failureSince: started);
     }
+
+    /// <summary>Описание в журнале для попытки, ожидание которой пользователь отменил.</summary>
+    public const string Cancelled = "Ожидание отменено пользователем, итог попытки неизвестен.";
 
     /// <summary>«Связь есть, но рвётся»: только чтение журнала и сигнала, затем вывод и запись в журнал попыток.</summary>
     public WizardOutcome DiagnoseUnstable(Guid interfaceId)
@@ -232,10 +266,12 @@ public sealed class ConnectionWizard(
 
     public IReadOnlyList<LoggedAttempt> Journal(int count = 50) => log.Recent(count);
 
-    private WizardOutcome Diagnose(Guid interfaceId, DateTimeOffset started, string? verifiedVersion, AttemptResult result, FailureInfo? failure)
+    private WizardOutcome Diagnose(Guid interfaceId, DateTimeOffset started, string? verifiedVersion, AttemptResult result,
+        FailureInfo? failure, DateTimeOffset? failureSince = null)
     {
-        var report = collector.Collect(interfaceId, Target.Ssid, Target.ProfileName, verifiedVersion);
-        failure = report.Failure ?? failure;
+        var report = collector.Collect(interfaceId, Target.Ssid, Target.ProfileName, verifiedVersion, failureSince);
+        // Отказ, найденный в ожидании, точнее; сборщик дополняет его этапом IP при связи без адреса.
+        failure = report.Failure is { Stage: FailureStage.IpConfig } ip4 ? ip4 : failure ?? report.Failure;
         var obs = report.Observations;
         if (failure?.Stage is { } stage && obs.Stage is null) obs = obs with { Stage = stage };
 

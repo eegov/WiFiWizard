@@ -16,6 +16,13 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // Последний рубеж: ошибка в обработчике показывается, а не роняет мастер посреди подключения.
+        DispatcherUnhandledException += (_, a) =>
+        {
+            MessageBox.Show(a.Exception.Message, "Мастер подключения к USTU_CORP", MessageBoxButton.OK, MessageBoxImage.Error);
+            a.Handled = true;
+        };
+        TaskScheduler.UnobservedTaskException += (_, a) => a.SetObserved();
 
         // --snapshot <папка>: снять все экраны на условных данных в PNG и выйти. Система не затрагивается.
         if (e.Args is ["--snapshot", var dir])
@@ -47,6 +54,7 @@ public partial class App : Application
 
         var window = new MainWindow();
         var presenter = new WizardPresenter(window.Shell, wizard, wlan, engine.Rules, journalPath, window.Close);
+        window.Closing += (_, _) => presenter.CancelWork();
         presenter.Main();
         MainWindow = window;
         window.Show();

@@ -13,7 +13,10 @@ public sealed record ObservationReport(
 public interface IObservationCollector
 {
     /// <param name="lastVerifiedProfileVersion">Версия профиля при последней успешной сверке или null.</param>
-    ObservationReport Collect(Guid interfaceId, string ssid, string profileName, string? lastVerifiedProfileVersion);
+    /// <param name="failureSince">С какого момента искать отказ; по умолчанию за последние 10 минут.
+    /// Мастер передаёт начало своей попытки, чтобы не приписать ей отказ прошлой.</param>
+    ObservationReport Collect(Guid interfaceId, string ssid, string profileName, string? lastVerifiedProfileVersion,
+        DateTimeOffset? failureSince = null);
 }
 
 /// <summary>
@@ -27,7 +30,8 @@ public sealed class ObservationCollector(IWlanApi wlan, IWlanEventSource events,
     /// <summary>Сколько истории читать, чтобы узнать, было ли соединение установлено до начала окна.</summary>
     public static readonly TimeSpan History = TimeSpan.FromHours(24);
 
-    public ObservationReport Collect(Guid interfaceId, string ssid, string profileName, string? lastVerifiedProfileVersion)
+    public ObservationReport Collect(Guid interfaceId, string ssid, string profileName, string? lastVerifiedProfileVersion,
+        DateTimeOffset? failureSince = null)
     {
         var notes = new List<string>();
         var now = clock.GetUtcNow();
@@ -64,7 +68,8 @@ public sealed class ObservationCollector(IWlanApi wlan, IWlanEventSource events,
         var drops = WlanEventInterpreter.CountUnplannedDrops(log, ssid, interfaceId, now, oldest, connected);
         if (drops is null) notes.Add("Число обрывов неизвестно: нет наблюдений за все 10 минут или соединение не устанавливалось.");
 
-        var failure = WlanEventInterpreter.LastFailure(log, ssid, interfaceId, now - WlanEventInterpreter.DropWindow);
+        var failure = WlanEventInterpreter.LastFailure(log, ssid, interfaceId, failureSince ?? now - WlanEventInterpreter.DropWindow);
+        if (failure is { Pending: true }) failure = null;
         FailureStage? stage = failure?.Stage;
 
         // IP-конфигурация имеет смысл только при установленной связи.
