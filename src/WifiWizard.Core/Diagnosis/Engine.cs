@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace WifiWizard.Core.Diagnosis;
 
 public sealed record Recommendation(DiagnosticCheck Check, double Score, IReadOnlyList<int> SupportingRules, string Explanation);
@@ -47,11 +49,15 @@ public sealed class FuzzyInferenceEngine(IRuleRepository repository) : IDiagnosi
 
         foreach (var rule in _base.Rules)
         {
-            if (rule.Truth(o) is not { } truth)
+            var (knownMin, unknown) = rule.Evaluate(o);
+            if (unknown.Count > 0)
             {
-                foreach (var p in rule.Premises.Where(p => p.Truth(o) is null)) missing.Add(p.Feature);
+                // Правило пропускается. Признаки просим собрать, только если они могут его включить:
+                // известная посылка с нулевой степенью гасит правило при любых значениях остальных.
+                if (knownMin > 0) missing.UnionWith(unknown);
                 continue;
             }
+            var truth = knownMin;
             activations.Add(new(rule.Number, truth));
             if (truth <= 0 || !Allowed(rule.Conclusion, o)) continue;
 
@@ -84,13 +90,15 @@ public sealed class FuzzyInferenceEngine(IRuleRepository repository) : IDiagnosi
         check != DiagnosticCheck.IpConfig || o.Stage == FailureStage.IpConfig;
 
     private static string Explain(DiagnosticCheck c, double score, List<int> rules) =>
-        $"{Name(c)}: оценка {score:0.00}, правила {string.Join(", ", rules.Order())}";
+        string.Create(CultureInfo.InvariantCulture,
+            $"{Name(c)}: оценка {score:0.00}, правила {string.Join(", ", rules.Order())}");
 
     public static string Name(DiagnosticCheck c) => c switch
     {
         DiagnosticCheck.Radio => "Радиосвязь",
         DiagnosticCheck.EapProfile => "Профиль EAP-TTLS",
         DiagnosticCheck.Account => "Учётная запись",
-        _ => "Получение IP-адреса",
+        DiagnosticCheck.IpConfig => "Получение IP-адреса",
+        _ => throw new ArgumentOutOfRangeException(nameof(c), c, "Неизвестная проверка."),
     };
 }

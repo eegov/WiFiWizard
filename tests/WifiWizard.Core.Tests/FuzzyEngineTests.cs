@@ -40,11 +40,14 @@ public class FuzzyEngineTests
         Assert.Equal(expected, Terms("drops", "frequent").Function.Degree(drops), 9);
 
     [Fact]
-    public void Equal_scores_explicit_stage_rule_wins()
+    public void Equal_scores_explicit_stage_rule_wins_over_check_order()
     {
-        // Профиль изменён (правило 5, без этапа) = 1,0; радио через этап (правило 2) = 1,0.
-        var r = Engine.Rank(new ObservationSet(null, null, FailureStage.Radio, null, ProfileChanged: true));
-        Assert.Equal([DiagnosticCheck.Radio, DiagnosticCheck.EapProfile], r.Recommendations.Select(x => x.Check));
+        // Radio (правило 1, без этапа) = 1,0; IpConfig (правило 6, этап) = 1,0.
+        // По порядку проверок Radio раньше IpConfig, но правило с этапом важнее.
+        var r = Engine.Rank(new ObservationSet(10, 6, FailureStage.IpConfig, false));
+        Assert.Equal([DiagnosticCheck.IpConfig, DiagnosticCheck.Radio], r.Recommendations.Select(x => x.Check));
+        Assert.Equal(1.0, r.Recommendations[0].Score, 9);
+        Assert.Equal(1.0, r.Recommendations[1].Score, 9);
     }
 
     [Fact]
@@ -69,9 +72,55 @@ public class FuzzyEngineTests
     {
         var r = Engine.Rank(new ObservationSet(null, null, FailureStage.EapUnspecified));
         Assert.Equal(DiagnosisOutcome.NeedMoreData, r.Outcome);
-        Assert.Contains("signal", r.MissingFeatures);
+        // правило 6 уже ложно по этапу, поэтому ip не нужен; правила 1 и 3 ждут сигнал и обрывы
+        Assert.Equal(["drops", "signal"], r.MissingFeatures);
         Assert.DoesNotContain(r.Activations, a => a.RuleNumber is 1 or 3 or 4);
     }
+
+    [Fact]
+    public void Known_zero_premise_does_not_request_unknown_drops()
+    {
+        // weak(80) = 0, поэтому правило 1 ложно при любых обрывах; правило 6 ложно (IP есть)
+        var r = Engine.Rank(new ObservationSet(80, null, FailureStage.IpConfig, true));
+        Assert.Equal(DiagnosisOutcome.NoRecommendation, r.Outcome);
+        Assert.Empty(r.MissingFeatures);
+    }
+
+    [Fact]
+    public void Known_zero_premise_does_not_request_unknown_signal()
+    {
+        // frequent(0) = 0 гасит правило 1; правила 3 и 4 ложны по этапу; правило 6 ложно (IP есть)
+        var r = Engine.Rank(new ObservationSet(null, 0, FailureStage.IpConfig, true));
+        Assert.Equal(DiagnosisOutcome.NoRecommendation, r.Outcome);
+        Assert.Empty(r.MissingFeatures);
+    }
+
+    [Fact]
+    public void Explanation_uses_invariant_culture()
+    {
+        var prev = System.Globalization.CultureInfo.CurrentCulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("ru-RU");
+            var r = Engine.Rank(new ObservationSet(42, 4, FailureStage.EapUnspecified, true));
+            Assert.Contains("0.60", r.First!.Explanation);
+        }
+        finally { System.Globalization.CultureInfo.CurrentCulture = prev; }
+    }
+
+    [Theory]
+    [InlineData(-1, null)] [InlineData(101, null)] [InlineData(null, -1)]
+    public void Observation_values_out_of_range_are_rejected(int? signal, int? drops) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ObservationSet(signal, drops));
+
+    [Fact]
+    public void Observation_with_expression_is_validated_too() =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ObservationSet(50) with { SignalQuality = 150 });
+
+    [Theory]
+    [InlineData(0, 0)] [InlineData(100, 99)]
+    public void Observation_boundary_values_are_accepted(int signal, int drops) =>
+        Assert.Equal(signal, new ObservationSet(signal, drops).SignalQuality);
 
     [Fact]
     public void Partial_data_still_ranks_known_rules()
@@ -117,7 +166,20 @@ public class FuzzyEngineTests
             [DiagnosticCheck.Radio, DiagnosticCheck.Radio, DiagnosticCheck.Radio, DiagnosticCheck.Account,
              DiagnosticCheck.EapProfile, DiagnosticCheck.IpConfig],
             rb.Rules.Select(x => x.Conclusion));
+        Assert.Equal([1, 2, 3, 4, 5, 6], rb.Rules.Select(x => x.Number));
+        Assert.Equal([false, true, true, true, false, true], rb.Rules.Select(x => x.HasExplicitStage));
+        Assert.Equal(
+            ["signal:weak drops:frequent", "stage=Radio", "signal:weak stage=EapUnspecified",
+             "signal:sufficient stage=EapUnspecified", "profileChanged=True", "stage=IpConfig ip=False"],
+            rb.Rules.Select(r => string.Join(" ", r.Premises.Select(Describe))));
     }
+
+    private static string Describe(Premise p) => p switch
+    {
+        FuzzyPremise f => $"{f.Feature}:{f.Term.Name}",
+        CrispPremise c => $"{c.Feature}={c.Expected}",
+        _ => throw new InvalidOperationException(),
+    };
 
     private static Term Terms(string feature, string name) =>
         JsonRuleRepository.Default().Load().Variables.Single(v => v.FeatureCode == feature).Terms.Single(t => t.Name == name);

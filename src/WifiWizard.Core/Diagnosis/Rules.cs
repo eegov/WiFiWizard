@@ -13,14 +13,11 @@ public sealed class FuzzyPremise(string feature, Term term) : Premise(feature)
     public override double? Truth(ObservationSet o) => o.GetNumber(Feature) is { } x ? Term.Function.Degree(x) : null;
 }
 
-/// <summary>Чёткая посылка: степень 1 или 0.</summary>
-public sealed class CrispPremise(string feature, string expected) : Premise(feature)
+/// <summary>Чёткая посылка: степень 1 или 0. Expected уже приведён к типу признака (FailureStage или bool).</summary>
+public sealed class CrispPremise(string feature, object expected) : Premise(feature)
 {
-    public string Expected { get; } = expected;
-    public override double? Truth(ObservationSet o) =>
-        o.Get(Feature) is { } v
-            ? string.Equals(v.ToString(), Expected, StringComparison.OrdinalIgnoreCase) ? 1 : 0
-            : null;
+    public object Expected { get; } = expected;
+    public override double? Truth(ObservationSet o) => o.Get(Feature) is { } v ? (v.Equals(Expected) ? 1 : 0) : null;
 }
 
 public sealed class Rule(int number, DiagnosticCheck conclusion, bool hasExplicitStage, IReadOnlyList<Premise> premises)
@@ -30,16 +27,27 @@ public sealed class Rule(int number, DiagnosticCheck conclusion, bool hasExplici
     public bool HasExplicitStage { get; } = hasExplicitStage;
     public IReadOnlyList<Premise> Premises { get; } = premises;
 
+    /// <summary>
+    /// Минимум по известным посылкам и список признаков неизвестных посылок.
+    /// Если KnownMin = 0, правило ложно при любых значениях неизвестных признаков.
+    /// </summary>
+    public (double KnownMin, IReadOnlyList<string> Unknown) Evaluate(ObservationSet o)
+    {
+        double min = 1;
+        var unknown = new List<string>();
+        foreach (var p in Premises)
+        {
+            if (p.Truth(o) is { } t) min = Math.Min(min, t);
+            else unknown.Add(p.Feature);
+        }
+        return (min, unknown);
+    }
+
     /// <summary>Истинность посылки по минимуму; null, если есть неизвестная посылка (правило пропускается).</summary>
     public double? Truth(ObservationSet o)
     {
-        double min = 1;
-        foreach (var p in Premises)
-        {
-            if (p.Truth(o) is not { } t) return null;
-            min = Math.Min(min, t);
-        }
-        return min;
+        var (min, unknown) = Evaluate(o);
+        return unknown.Count == 0 ? min : null;
     }
 }
 
