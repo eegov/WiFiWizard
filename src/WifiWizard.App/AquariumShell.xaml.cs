@@ -97,9 +97,8 @@ public partial class AquariumShell : UserControl
         });
         BackOrb.Children.Add(new Path
         {
-            Data = Geometry.Parse("M13.5 7 L8.5 12 L13.5 17 M9 12 H16.5"), Stroke = Brushes.White, StrokeThickness = 2.4,
+            Data = Geometry.Parse("M12.5 6 L7.5 11 L12.5 16 M8 11 H15.5"), Stroke = Brushes.White, StrokeThickness = 2.4,
             StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round,
-            Margin = new(-1, -1, 0, 0),
         });
         BackOrb.Children.Add(new Ellipse
         {

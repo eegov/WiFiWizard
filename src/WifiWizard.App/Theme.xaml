@@ -19,7 +19,6 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Grid>
-                        <Border x:Name="Glow" CornerRadius="3" Margin="-2" BorderThickness="0" Background="Transparent"/>
                         <Border x:Name="Outer" CornerRadius="3" BorderThickness="1" BorderBrush="#707070">
                             <Border x:Name="Inner" CornerRadius="2" BorderThickness="1" BorderBrush="#CCFFFFFF" Background="{StaticResource BtnNormal}">
                                 <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}" RecognizesAccessKey="True"/>
@@ -31,7 +30,11 @@
                             <Setter TargetName="Outer" Property="BorderBrush" Value="#3c7fb1"/>
                             <Setter TargetName="Inner" Property="BorderBrush" Value="#c4e5f6"/>
                             <Setter TargetName="Inner" Property="Background" Value="{StaticResource BtnHot}"/>
-                            <Setter TargetName="Glow" Property="Background" Value="#3348A8E6"/>
+                            <Setter TargetName="Outer" Property="Effect">
+                                <Setter.Value>
+                                    <DropShadowEffect ShadowDepth="0" BlurRadius="4" Color="#48A8E6" Opacity="0.5"/>
+                                </Setter.Value>
+                            </Setter>
                         </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="Outer" Property="BorderBrush" Value="#3c7fb1"/>
@@ -46,7 +49,7 @@
                             <Setter TargetName="Outer" Property="BorderBrush" Value="#adb2b5"/>
                             <Setter TargetName="Inner" Property="BorderBrush" Value="Transparent"/>
                             <Setter TargetName="Inner" Property="Background" Value="#f4f4f4"/>
-                            <Setter TargetName="Glow" Property="Background" Value="Transparent"/>
+                            <Setter TargetName="Outer" Property="Effect" Value="{x:Null}"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>

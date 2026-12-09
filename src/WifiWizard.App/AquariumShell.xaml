@@ -143,8 +143,8 @@
                         </LinearGradientBrush>
                     </Border.Background>
                     <Grid>
-                        <Path Stroke="#3b0b05" StrokeThickness="4" Data="M17.5 5 L25.5 13 M25.5 5 L17.5 13" Margin="-1,0,0,0"/>
-                        <Path Stroke="White" StrokeThickness="2" Data="M17.5 5 L25.5 13 M25.5 5 L17.5 13" Margin="-1,0,0,0"/>
+                        <Path Stroke="#3b0b05" StrokeThickness="4" Data="M16.5 5 L24.5 13 M24.5 5 L16.5 13"/>
+                        <Path Stroke="White" StrokeThickness="2" Data="M16.5 5 L24.5 13 M24.5 5 L16.5 13"/>
                     </Grid>
                 </Border>
             </Button>

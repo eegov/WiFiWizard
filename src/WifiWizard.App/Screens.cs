@@ -220,7 +220,7 @@ public static class Screens
         var obs = o.Observations!;
         var title = unstable ? "Связь с USTU_CORP нестабильна" : "Подключиться не удалось";
         var sub = o.Failure is { } f ? "Windows: " + Lower(f.Description) : "Мастер прочитал журнал Windows за последние 10 минут.";
-        var chips = new WrapPanel { Margin = new(44, -4, 0, 0) };
+        var chips = new WrapPanel { Margin = new(44, 0, 0, 0) };
         foreach (var c in Chips(obs)) chips.Children.Add(c);
 
         var recs = o.Diagnosis!.Recommendations.Take(3).Select((r, i) => (UIElement)Kit.Recommendation(i + 1, Advice(r.Check), r.Score));
