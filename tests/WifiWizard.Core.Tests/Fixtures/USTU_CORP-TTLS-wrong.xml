@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+  <name>USTU_CORP-TTLS-wrong</name>
+  <SSIDConfig>
+    <SSID>
+      <name>USTU_CORP</name>
+    </SSID>
+  </SSIDConfig>
+  <connectionType>ESS</connectionType>
+  <connectionMode>manual</connectionMode>
+  <autoSwitch>false</autoSwitch>
+  <MSM>
+    <security>
+      <authEncryption>
+        <authentication>WPA2</authentication>
+        <encryption>AES</encryption>
+        <useOneX>true</useOneX>
+      </authEncryption>
+      <PMKCacheMode>disabled</PMKCacheMode>
+      <OneX xmlns="http://www.microsoft.com/networking/OneX/v1">
+        <cacheUserData>false</cacheUserData>
+        <authMode>user</authMode>
+        <EAPConfig>
+          <EapHostConfig xmlns="http://www.microsoft.com/provisioning/EapHostConfig"
+                         xmlns:eap="http://www.microsoft.com/provisioning/EapCommon">
+            <EapMethod>
+              <eap:Type>21</eap:Type>
+              <eap:VendorId>0</eap:VendorId>
+              <eap:VendorType>0</eap:VendorType>
+              <eap:AuthorId>311</eap:AuthorId>
+            </EapMethod>
+            <Config>
+              <EapTtls xmlns="http://www.microsoft.com/provisioning/EapTtlsConnectionPropertiesV1">
+                <ServerValidation>
+                  <ServerNames>wifi.ulstu.ru</ServerNames>
+                  <TrustedRootCAHash>72 D0 BD 93 7B 24 62 18 D0 97 D6 93 B2 95 4E E1 FD B1 91 9A</TrustedRootCAHash>
+                  <DisablePrompt>true</DisablePrompt>
+                </ServerValidation>
+                <Phase2Authentication>
+                  <PAPAuthentication />
+                </Phase2Authentication>
+                <Phase1Identity>
+                  <IdentityPrivacy>false</IdentityPrivacy>
+                </Phase1Identity>
+              </EapTtls>
+            </Config>
+          </EapHostConfig>
+        </EAPConfig>
+      </OneX>
+    </security>
+  </MSM>
+</WLANProfile>
