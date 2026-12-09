@@ -8,6 +8,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Diagnosis\rules.json" LogicalName="rules.json" />
+    <EmbeddedResource Include="Trust\ustu-wifi-ca.pem" LogicalName="ustu-wifi-ca.pem" />
+    <EmbeddedResource Include="Trust\ustu-corp-server-20261208.cer" LogicalName="ustu-corp-server.cer" />
   </ItemGroup>
 
 </Project>
