@@ -1,0 +1,133 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+
+    <LinearGradientBrush x:Key="BtnNormal" StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#f2f2f2" Offset="0"/><GradientStop Color="#ebebeb" Offset="0.5"/><GradientStop Color="#dddddd" Offset="0.5"/><GradientStop Color="#cfcfcf" Offset="1"/></LinearGradientBrush>
+    <LinearGradientBrush x:Key="BtnHot" StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#eaf6fd" Offset="0"/><GradientStop Color="#d9f0fc" Offset="0.5"/><GradientStop Color="#bee6fd" Offset="0.5"/><GradientStop Color="#a7d9f5" Offset="1"/></LinearGradientBrush>
+    <LinearGradientBrush x:Key="BtnPressed" StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#e5f4fc" Offset="0"/><GradientStop Color="#c4e5f6" Offset="0.5"/><GradientStop Color="#98d1ef" Offset="0.5"/><GradientStop Color="#68b3db" Offset="1"/></LinearGradientBrush>
+
+    <!-- Кнопка Windows 7: рамка #707070, радиус 3, двойной серый градиент. -->
+    <Style x:Key="Win7Button" TargetType="Button">
+        <Setter Property="MinWidth" Value="75"/>
+        <Setter Property="Height" Value="23"/>
+        <Setter Property="Padding" Value="12,0"/>
+        <Setter Property="Margin" Value="8,0,0,0"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="Foreground" Value="Black"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Grid>
+                        <Border x:Name="Glow" CornerRadius="3" Margin="-2" BorderThickness="0" Background="Transparent"/>
+                        <Border x:Name="Outer" CornerRadius="3" BorderThickness="1" BorderBrush="#707070">
+                            <Border x:Name="Inner" CornerRadius="2" BorderThickness="1" BorderBrush="#CCFFFFFF" Background="{StaticResource BtnNormal}">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}" RecognizesAccessKey="True"/>
+                            </Border>
+                        </Border>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsDefault" Value="True">
+                            <Setter TargetName="Outer" Property="BorderBrush" Value="#3c7fb1"/>
+                            <Setter TargetName="Inner" Property="BorderBrush" Value="#c4e5f6"/>
+                            <Setter TargetName="Inner" Property="Background" Value="{StaticResource BtnHot}"/>
+                            <Setter TargetName="Glow" Property="Background" Value="#3348A8E6"/>
+                        </Trigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Outer" Property="BorderBrush" Value="#3c7fb1"/>
+                            <Setter TargetName="Inner" Property="Background" Value="{StaticResource BtnHot}"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Outer" Property="BorderBrush" Value="#2c628b"/>
+                            <Setter TargetName="Inner" Property="Background" Value="{StaticResource BtnPressed}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Foreground" Value="#838383"/>
+                            <Setter TargetName="Outer" Property="BorderBrush" Value="#adb2b5"/>
+                            <Setter TargetName="Inner" Property="BorderBrush" Value="Transparent"/>
+                            <Setter TargetName="Inner" Property="Background" Value="#f4f4f4"/>
+                            <Setter TargetName="Glow" Property="Background" Value="Transparent"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Командная ссылка приветствия: белая карточка, при наведении голубая. -->
+    <Style x:Key="CommandLink" TargetType="Button">
+        <Setter Property="Margin" Value="0"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="B" CornerRadius="3" BorderThickness="1" BorderBrush="#d7d7d7" Background="White" Padding="14,10">
+                        <ContentPresenter/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="B" Property="BorderBrush" Value="#b7c9dc"/>
+                            <Setter TargetName="B" Property="Background">
+                                <Setter.Value>
+                                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                        <GradientStop Color="#fbfdff" Offset="0"/>
+                                        <GradientStop Color="#eef5fb" Offset="1"/>
+                                    </LinearGradientBrush>
+                                </Setter.Value>
+                            </Setter>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="B" Property="BorderBrush" Value="#8fb2d6"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="CommandLinkHot" TargetType="Button" BasedOn="{StaticResource CommandLink}">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="B" CornerRadius="3" BorderThickness="1" BorderBrush="#b7c9dc" Padding="14,10">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#fbfdff" Offset="0"/>
+                                <GradientStop Color="#eef5fb" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <ContentPresenter/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="B" Property="BorderBrush" Value="#8fb2d6"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- Кнопки заголовка без своей отрисовки фокуса и фона: вид задаёт содержимое. -->
+    <Style x:Key="Bare" TargetType="Button">
+        <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <ContentPresenter x:Name="C"/>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="C" Property="Opacity" Value="0.85"/>
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="C" Property="Opacity" Value="0.7"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+</ResourceDictionary>

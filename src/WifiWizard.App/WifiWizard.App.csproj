@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>WifiWizard</AssemblyName>
+    <RootNamespace>WifiWizard.App</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\WifiWizard.Core\WifiWizard.Core.csproj" />
+    <ProjectReference Include="..\WifiWizard.Windows\WifiWizard.Windows.csproj" />
+  </ItemGroup>
+
+</Project>
