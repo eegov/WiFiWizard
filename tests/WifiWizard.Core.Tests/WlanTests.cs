@@ -178,9 +178,16 @@ internal sealed class FakeWlan : IWlanApi
     public int ConnectCalls { get; private set; }
     public Func<string, string>? CorruptOnWrite { get; set; }
     public int? FailWithCode { get; set; }
+    public int? ConnectFailCode { get; set; }
     public bool DenyQuery { get; set; }
 
-    public IReadOnlyList<WlanInterfaceInfo> GetInterfaces() => [new(Adapter, "Fake", WlanInterfaceState.Disconnected)];
+    public int? InterfacesError { get; set; }
+    public bool NoAdapter { get; set; }
+    public Action? OnConnect { get; set; }
+
+    public IReadOnlyList<WlanInterfaceInfo> GetInterfaces() =>
+        InterfacesError is { } e ? throw new WlanException("WlanOpenHandle", e)
+        : NoAdapter ? [] : [new(Adapter, "Fake", WlanInterfaceState.Disconnected)];
 
     public WlanConnectionInfo? GetCurrentConnection(Guid interfaceId) =>
         DenyQuery ? throw new WlanException("WlanQueryInterface", WlanException.AccessDenied) : Connection;
@@ -198,7 +205,12 @@ internal sealed class FakeWlan : IWlanApi
         Profiles[name] = CorruptOnWrite?.Invoke(profileXml) ?? profileXml;
     }
 
-    public void Connect(Guid interfaceId, string profileName) => ConnectCalls++;
+    public void Connect(Guid interfaceId, string profileName)
+    {
+        ConnectCalls++;
+        if (ConnectFailCode is { } c) throw new WlanException("WlanConnect", c);
+        OnConnect?.Invoke();
+    }
 }
 
 public class ProfileServiceTests

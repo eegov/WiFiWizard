@@ -38,6 +38,9 @@ public sealed class FuzzyInferenceEngine(IRuleRepository repository) : IDiagnosi
     private const double Eps = 1e-9;
     private readonly RuleBase _base = repository.Load();
 
+    /// <summary>Загруженная база правил (для объяснения и журнала).</summary>
+    public RuleBase Rules => _base;
+
     public DiagnosisResult Rank(ObservationSet o)
     {
         if (o.Stage == FailureStage.Certificate)
