@@ -81,8 +81,42 @@ public class WlanEventInterpreterTests
     [Fact]
     public void Drops_are_known_when_connection_established_before_window()
     {
-        // Окно 16:25-16:35: подключение с 15:30 ещё не разорвано.
-        Assert.Equal(0, WlanEventInterpreter.CountUnplannedDrops(Until(At(16, 35)), "USTU_CORP", Adapter, At(16, 35), At(0, 0), false));
+        // Окно 16:25-16:35: подключение с 15:30 ещё не разорвано, связь есть сейчас.
+        Assert.Equal(0, WlanEventInterpreter.CountUnplannedDrops(Until(At(16, 35)), "USTU_CORP", Adapter, At(16, 35), At(0, 0), true));
+    }
+
+    [Fact]
+    public void Stale_connect_before_window_without_disconnect_proves_nothing()
+    {
+        // 8001 в 15:30 без 8003 и без связи сейчас (например, ноутбук выключили): обрывы неизвестны.
+        Assert.Null(WlanEventInterpreter.CountUnplannedDrops(Until(At(16, 35)), "USTU_CORP", Adapter, At(16, 35), At(0, 0), false));
+    }
+
+    [Fact]
+    public void Connect_before_window_and_drop_in_window_is_counted()
+    {
+        var t = At(18, 0);
+        var events = new[]
+        {
+            new WlanEvent(8001, t.AddMinutes(-30), Adapter, "USTU_CORP", "70", null, null, null),
+            new WlanEvent(8003, t.AddMinutes(-3), Adapter, "USTU_CORP", "70", 0, null, null),
+        };
+        Assert.Equal(1, WlanEventInterpreter.CountUnplannedDrops(events, "USTU_CORP", Adapter, t, t.AddHours(-1), false));
+    }
+
+    [Fact]
+    public void Reauthentication_of_established_session_is_not_a_failure()
+    {
+        // Окно 16:00-16:10 сессии 4: только 12011/12012, связь установлена раньше.
+        Assert.Null(FailureAt(At(16, 10, 50)));
+    }
+
+    [Fact]
+    public void Reason_163851_without_1x_events_does_not_prove_radio_stage()
+    {
+        var t = At(19, 0);
+        var events = new[] { new WlanEvent(8002, t.AddSeconds(-5), Adapter, "USTU_CORP", "61", 163851, null, null) };
+        Assert.Null(WlanEventInterpreter.LastFailure(events, "USTU_CORP", Adapter, t.AddMinutes(-10))!.Stage);
     }
 
     [Fact]
@@ -223,6 +257,31 @@ public class ProfileServiceTests
         Assert.Equal(ApplyOutcome.NotApplied, r.Outcome);
         Assert.False(r.ProfileWasWritten);
         Assert.Contains("доступа", r.Error);
+    }
+
+    [Fact]
+    public void Read_error_before_write_is_reported_as_not_applied()
+    {
+        var wlan = new ThrowingReadWlan();
+        var r = new ProfileService(wlan).Apply(FakeWlan.Adapter, Target);
+        Assert.Equal(ApplyOutcome.NotApplied, r.Outcome);
+        Assert.False(r.ProfileWasWritten);
+        Assert.Equal(0, wlan.SetProfileCalls);
+    }
+
+    [Fact]
+    public void All_users_profile_conflict_has_clear_message() =>
+        Assert.Contains("для всех пользователей", new WlanException("WlanSetProfile", WlanException.AlreadyExists).Message);
+
+    private sealed class ThrowingReadWlan : IWlanApi
+    {
+        public int SetProfileCalls { get; private set; }
+        public IReadOnlyList<WlanInterfaceInfo> GetInterfaces() => [];
+        public WlanConnectionInfo? GetCurrentConnection(Guid interfaceId) => null;
+        public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId) => [];
+        public string? GetProfileXml(Guid interfaceId, string profileName) => throw new WlanException("WlanGetProfile", WlanException.ServiceNotActive);
+        public void SetProfile(Guid interfaceId, string profileXml) => SetProfileCalls++;
+        public void Connect(Guid interfaceId, string profileName) { }
     }
 
     [Fact]

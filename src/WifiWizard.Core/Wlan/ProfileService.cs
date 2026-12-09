@@ -54,7 +54,9 @@ public sealed class ProfileService(IWlanApi wlan) : IProfileService
 
     public ProfileApplyResult Apply(Guid interfaceId, ProfileTarget target)
     {
-        var before = Inspect(interfaceId, target);
+        ProfileStatus before;
+        try { before = Inspect(interfaceId, target); }
+        catch (WlanException ex) { return new(ApplyOutcome.NotApplied, new(ProfileState.Absent, null, null), ex.Message); }
         if (before.IsUpToDate) return new(ApplyOutcome.AlreadyUpToDate, before, null);
 
         try { wlan.SetProfile(interfaceId, ProfileXmlBuilder.Build(target)); }

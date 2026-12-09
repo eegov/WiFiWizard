@@ -16,6 +16,7 @@ public sealed class WlanException(string operation, int code) : Exception(Descri
     public const int AccessDenied = 5;
     public const int NotFound = 1168;
     public const int ServiceNotActive = 1062;
+    public const int AlreadyExists = 183;
 
     public string Operation { get; } = operation;
     public int Code { get; } = code;
@@ -25,6 +26,7 @@ public sealed class WlanException(string operation, int code) : Exception(Descri
         AccessDenied => $"{operation}: нет доступа к сведениям Wi-Fi. В Windows 11 включите «Службы определения местоположения» (Параметры → Конфиденциальность и защита → Расположение) и разрешите их классическим приложениям.",
         ServiceNotActive => $"{operation}: служба автонастройки WLAN не запущена.",
         NotFound => $"{operation}: объект не найден.",
+        AlreadyExists => $"{operation}: в Windows уже есть профиль с этим именем для всех пользователей, и заменить его профилем текущего пользователя нельзя. Удалите его в параметрах Wi-Fi («Забыть») и запустите мастер снова.",
         _ => $"{operation}: ошибка Windows {code}.",
     };
 }

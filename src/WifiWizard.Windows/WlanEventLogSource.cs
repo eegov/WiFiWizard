@@ -25,7 +25,14 @@ public sealed class WlanEventLogSource : IWlanEventSource
     private static readonly string[] Fields =
         ["InterfaceGuid", "DeviceGuid", "SSID", "ConnectionId", "ReasonCode", "ErrorCode", "EAPReasonCode"];
 
+    /// <summary>EventLogException не наследует IOException: переводим, чтобы сборщик не падал на отсутствующем канале.</summary>
     public IReadOnlyList<WlanEvent> Read(DateTimeOffset since)
+    {
+        try { return ReadCore(since); }
+        catch (EventLogException ex) { throw new IOException(ex.Message, ex); }
+    }
+
+    private List<WlanEvent> ReadCore(DateTimeOffset since)
     {
         var idFilter = string.Join(" or ", Ids.Select(i => $"EventID={i}"));
         var time = since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
@@ -56,6 +63,12 @@ public sealed class WlanEventLogSource : IWlanEventSource
     }
 
     public DateTimeOffset? OldestEventTime()
+    {
+        try { return OldestCore(); }
+        catch (EventLogException ex) { throw new IOException(ex.Message, ex); }
+    }
+
+    private static DateTimeOffset? OldestCore()
     {
         using var reader = new EventLogReader(new EventLogQuery(LogName, PathType.LogName, "*"));
         using var first = reader.ReadEvent();

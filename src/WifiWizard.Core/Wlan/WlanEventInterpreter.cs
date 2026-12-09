@@ -43,10 +43,12 @@ public static class WlanEventInterpreter
         0x800B010F, // CERT_E_CN_NO_MATCH
     ];
 
-    /// <summary>Причины 8002, указывающие на этап радиосвязи (без начала 802.1X).</summary>
+    /// <summary>
+    /// Причины 8002, указывающие на этап радиосвязи (без начала 802.1X). 163851 сюда не входит:
+    /// в кампусе он шёл сразу после отказа EAP (12013), то есть сам этап не доказывает.
+    /// </summary>
     private static readonly HashSet<long> RadioFailureReasons =
     [
-        163851, // сеть недоступна
         229378, // драйвер отключился во время ассоциации
         229396, // не видно точки доступа, к которой можно подключиться
     ];
@@ -68,9 +70,11 @@ public static class WlanEventInterpreter
         var inWindow = mine.Where(e => e.Time >= start && e.Time <= now).ToList();
 
         var lastBefore = mine.LastOrDefault(e => e.Time < start && e.Id is Connected or Disconnected);
+        // 8001 до окна доказывает связь в окне, только если она сейчас есть или оборвалась в окне:
+        // без 8003 (сон, выключение) последний 8001 ничего не говорит о текущем окне.
         var establishedInWindow = connectedNow
             || inWindow.Any(e => e.Id == Connected)
-            || lastBefore?.Id == Connected;
+            || lastBefore?.Id == Connected && inWindow.Any(e => e.Id == Disconnected);
         if (!establishedInWindow) return null;
 
         return inWindow.Count(e => e.Id == Disconnected && e.ReasonCode is { } r && !PlannedDisconnectReasons.Contains(r));
@@ -109,6 +113,9 @@ public static class WlanEventInterpreter
             return new(null, code, $"Подключение не выполнено (причина {code}), этап не определён.");
         }
 
+        // Повторная аутентификация (12011/12012) или плановый 8003 уже установленной сессии: это не отказ.
+        if (last.Any(e => e.Id is OneXSucceeded or Disconnected))
+            return null;
         return new(null, null, "Попытка подключения не завершена, этап не определён.");
     }
 
