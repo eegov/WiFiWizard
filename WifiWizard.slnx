@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/WifiWizard.Core/WifiWizard.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WifiWizard.Core.Tests/WifiWizard.Core.Tests.csproj" />
+  </Folder>
+</Solution>

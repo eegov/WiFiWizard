@@ -1,0 +1,24 @@
+{
+  "version": "1.0",
+  "variables": [
+    { "feature": "signal", "name": "Качество сигнала", "unit": "%", "terms": [
+      { "name": "weak", "type": "linearDecreasing", "a": 30, "b": 60 },
+      { "name": "sufficient", "type": "complementOfLinearDecreasing", "a": 30, "b": 60 } ] },
+    { "feature": "drops", "name": "Обрывы за 10 минут", "unit": "шт.", "terms": [
+      { "name": "frequent", "type": "linearIncreasing", "a": 1, "b": 5 } ] }
+  ],
+  "rules": [
+    { "number": 1, "check": "Radio", "explicitStage": false, "premises": [
+      { "feature": "signal", "term": "weak" }, { "feature": "drops", "term": "frequent" } ] },
+    { "number": 2, "check": "Radio", "explicitStage": true, "premises": [
+      { "feature": "stage", "expected": "Radio" } ] },
+    { "number": 3, "check": "Radio", "explicitStage": true, "premises": [
+      { "feature": "signal", "term": "weak" }, { "feature": "stage", "expected": "EapUnspecified" } ] },
+    { "number": 4, "check": "Account", "explicitStage": true, "premises": [
+      { "feature": "signal", "term": "sufficient" }, { "feature": "stage", "expected": "EapUnspecified" } ] },
+    { "number": 5, "check": "EapProfile", "explicitStage": false, "premises": [
+      { "feature": "profileChanged", "expected": "true" } ] },
+    { "number": 6, "check": "IpConfig", "explicitStage": true, "premises": [
+      { "feature": "stage", "expected": "IpConfig" }, { "feature": "ip", "expected": "false" } ] }
+  ]
+}
