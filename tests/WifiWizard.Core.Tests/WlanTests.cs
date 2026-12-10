@@ -267,6 +267,32 @@ internal sealed class FakeWlan : IWlanApi
 
 public class ProfileServiceTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Auto_is_written_only_after_manual_verification_and_reverted_on_failure(bool failFirstWrite)
+    {
+        var target = Target with { AutoConnect = true };
+        var wlan = new FakeWlan();
+        var writes = new List<string?>();
+        wlan.CorruptOnWrite = xml =>
+        {
+            writes.Add(ProfileXmlReader.Parse(xml).ConnectionMode);
+            return writes.Count == (failFirstWrite ? 1 : 2)
+                ? xml.Replace("<DisablePrompt>true", "<DisablePrompt>false")
+                : xml;
+        };
+
+        var result = new ProfileService(wlan).Apply(FakeWlan.Adapter, target);
+
+        Assert.Equal(ApplyOutcome.AppliedButRejected, result.Outcome);
+        string?[] expected = failFirstWrite ? ["manual"] : ["manual", "auto", "manual"];
+        Assert.Equal(expected, writes);
+        var actual = wlan.Profiles[target.ProfileName];
+        Assert.Equal("manual", ProfileXmlReader.Parse(actual).ConnectionMode);
+        Assert.Equal(!failFirstWrite, ProfileVerifier.Verify(actual, target with { AutoConnect = false }).IsValid);
+    }
+
     private static readonly ProfileTarget Target = ProfileTarget.UstuCorp("73D0BD937B246218D097D693B2954EE1FDB1919A");
 
     [Fact]

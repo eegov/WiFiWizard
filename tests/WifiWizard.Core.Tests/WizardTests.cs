@@ -62,12 +62,13 @@ public class WizardTests
         public Func<byte[]> Ca { get; set; } = () => throw new HttpRequestException("нет сети");
 
         public ConnectionWizard Build(IObservationCollector? collector = null, IDiagnosisEngine? engine = null,
-            IServerCertificateStore? certificateStore = null, IAttemptLog? log = null)
+            IServerCertificateStore? certificateStore = null, IAttemptLog? log = null, IConnectionModeStore? modeStore = null)
         {
             var clock = new FixedClock(Now);
             var ip = new DelegateIp(() => Ip);
             return new ConnectionWizard(Wlan, new ProfileService(Wlan), collector ?? new ObservationCollector(Wlan, Events, ip, clock),
-                Events, ip, log ?? Log, engine ?? new FuzzyInferenceEngine(JsonRuleRepository.Default()), new StaticCa(() => Ca()), clock, Fast, certificateStore);
+                Events, ip, log ?? Log, engine ?? new FuzzyInferenceEngine(JsonRuleRepository.Default()), new StaticCa(() => Ca()),
+                clock, Fast, certificateStore, modeStore);
         }
 
         /// <summary>Windows установила связь этой попытки: событие 8001 и состояние Connected.</summary>
@@ -108,6 +109,13 @@ public class WizardTests
     private static ServerCertificateSelection NewCertificate() =>
         new(new("1234567890ABCDEF1234567890ABCDEF12345678", Now.LocalDateTime.AddYears(1), []), Imported: true);
 
+    private sealed class MemoryConnectionMode : IConnectionModeStore
+    {
+        private bool _autoConnect;
+        public bool ReadAutoConnect() => _autoConnect;
+        public void SaveAutoConnect(bool enabled) => _autoConnect = enabled;
+    }
+
     private static Rig Campus(int signal = 71)
     {
         var r = new Rig();
@@ -135,6 +143,96 @@ public class WizardTests
         var check = await r.Build(certificateStore: store).CheckAsync();
         Assert.Equal(cert.Target, check.Target);
         Assert.True(check.Profile!.IsUpToDate);
+    }
+
+    [Fact]
+    public async Task Mode_survives_wizard_restart_and_certificate_import_and_can_be_turned_off()
+    {
+        var r = Campus();
+        r.Wlan.Profiles[DefaultTarget.ProfileName] = ProfileXmlBuilder.Build(DefaultTarget);
+        var cert = NewCertificate();
+        var store = new MemoryCertificateStore(cert);
+        var preference = new MemoryConnectionMode();
+        var wizard = r.Build(certificateStore: store, modeStore: preference);
+
+        Assert.False(wizard.ReadAutoConnect());
+        Assert.True(wizard.SetAutoConnect(true).Saved);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], DefaultTarget with { AutoConnect = true }).IsValid);
+
+        var restarted = r.Build(certificateStore: store, modeStore: preference);
+        Assert.True(restarted.ReadAutoConnect());
+        Assert.Equal(CertificateImportStatus.ProfileUpdated, restarted.ImportCertificate("new-server.cer").Status);
+        var target = cert.Target! with { AutoConnect = true };
+        var check = await restarted.CheckAsync();
+        Assert.Equal(target, check.Target);
+        Assert.True(check.Profile!.IsUpToDate);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[target.ProfileName], target).IsValid);
+
+        r.ConnectOk(71);
+        Assert.True(restarted.SetAutoConnect(false).Saved);
+        Assert.False(restarted.ReadAutoConnect());
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[target.ProfileName], cert.Target!).IsValid);
+        Assert.Equal(WlanInterfaceState.Connected, r.Wlan.Connection?.State);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+        Assert.Equal(3, r.Log.Records.Count(x => x.Result == AttemptResult.ProfileApplied));
+    }
+
+    [Fact]
+    public async Task Auto_profile_does_not_restart_an_attempt_windows_already_started()
+    {
+        var r = Campus();
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        Assert.True(wizard.SetAutoConnect(true).Saved);
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+        var check = await wizard.CheckAsync();
+        Assert.True(check.Target!.AutoConnect);
+        var progress = new SyncProgress(step =>
+        {
+            if (step.Step == ConnectStep.ProfileReady) r.ConnectOk(71);
+        });
+
+        var result = await wizard.ConnectAsync(A, progress, expectedTarget: check.Target);
+
+        Assert.Equal(WizardOutcomeKind.Connected, result.Kind);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], check.Target).IsValid);
+    }
+
+    [Fact]
+    public async Task Changed_mode_requires_a_fresh_check_before_connecting()
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        var wizard = r.Build(modeStore: modes);
+        var check = await wizard.CheckAsync();
+        modes.SaveAutoConnect(true);
+
+        var result = await wizard.ConnectAsync(A, expectedTarget: check.Target);
+
+        Assert.Equal(WizardOutcomeKind.ProfileRejected, result.Kind);
+        Assert.Contains("Режим подключения изменился", result.Error);
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+    }
+
+    [Fact]
+    public async Task Other_network_association_is_not_reported_as_the_auto_attempt()
+    {
+        var r = Campus();
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+        Assert.True(wizard.SetAutoConnect(true).Saved);
+        var progress = new SyncProgress(step =>
+        {
+            if (step.Step == ConnectStep.ProfileReady)
+                r.Wlan.Connection = new("OtherWifi", "OtherWifi", 71, WlanInterfaceState.Associating);
+        });
+
+        var result = await wizard.ConnectAsync(A, progress);
+
+        Assert.Equal(WizardOutcomeKind.ProfileRejected, result.Kind);
+        Assert.Contains("Windows ещё выполняет подключение", result.Error);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
     }
 
     [Fact]

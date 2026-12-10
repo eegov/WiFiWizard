@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using WifiWizard.Core.Diagnosis;
+using WifiWizard.Core.Profile;
 using WifiWizard.Core.Trust;
 using WifiWizard.Core.Wizard;
 using WifiWizard.Core.Wlan;
@@ -51,15 +52,17 @@ public partial class App : Application
         var ip = new IpConfigProbe();
         var certificatePath = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WifiWizard", "server.cer");
+        var connectionModePath = Path.Combine(Path.GetDirectoryName(certificatePath)!, "connection-mode.txt");
         var wizard = new ConnectionWizard(wlan, new ProfileService(wlan), new ObservationCollector(wlan, events, ip, TimeProvider.System),
             events, ip, log, engine, new HttpCaPublicationSource(), TimeProvider.System,
-            certificateStore: new FileServerCertificateStore(certificatePath));
+            certificateStore: new FileServerCertificateStore(certificatePath),
+            connectionModeStore: new FileConnectionModeStore(connectionModePath));
 
         var window = new MainWindow();
         var presenter = new WizardPresenter(window.Shell, wizard, engine.Rules, journalPath, window.Close);
         window.Closing += (_, args) =>
         {
-            if (presenter.IsImportInProgress) args.Cancel = true;
+            if (presenter.IsImportInProgress || presenter.IsConnectionModeChangeInProgress) args.Cancel = true;
             else presenter.CancelWork();
         };
         presenter.Main();

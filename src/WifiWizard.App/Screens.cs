@@ -16,6 +16,7 @@ namespace WifiWizard.App;
 public interface INavigator
 {
     void Main();
+    void SetAutoConnect(bool enabled);
     void Check();
     void Profile();
     void StartConnect();
@@ -41,18 +42,41 @@ public static class Screens
 
     // ---------- приветствие ----------
 
-    public static WizardScreen Welcome(INavigator nav) => new(
-        Stack(12,
-            Instr("Подключение к сети УлГТУ USTU_CORP"),
-            P("Мастер проверит адаптер и сертификат сервера, при необходимости создаст профиль EAP-TTLS/PAP и запустит подключение."),
-            BigCommand(Icons.Network(), "Подключиться",
-                "При первом входе Windows запросит логин и пароль УлГТУ и сохранит их для повторных подключений.",
-                nav.Check, hot: true),
-            BigCommand(Icons.Network(bolt: true), "Связь есть, но рвётся: найти причину",
-                "Мастер прочитает журнал Windows за последние 10 минут и оценит сигнал.", nav.Diagnose),
-            BigCommand(Icons.Log(), "Журнал попыток",
-                "Прошлые подключения, их исход и рекомендации. Хранится только на этом компьютере.", () => nav.Journal())),
-        [new("Импорт сертификата", nav.StartCertificateImport), new("Отмена", nav.Close)], Back: null, Stage: -1, Help: nav.Help);
+    public static WizardScreen Welcome(INavigator nav, bool? autoConnect = false, string? modeMessage = null,
+        bool modeWarning = false, bool resetMode = false)
+    {
+        var option = new CheckBox
+        {
+            Content = "Подключаться автоматически",
+            IsChecked = autoConnect ?? false,
+            IsEnabled = autoConnect.HasValue,
+            MinHeight = 24,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new(48, 0, 0, 0),
+        };
+        option.Click += (_, _) => nav.SetAutoConnect(option.IsChecked is true);
+
+        return new(
+            Stack(12,
+                Instr("Подключение к сети УлГТУ USTU_CORP"),
+                P("Мастер проверит адаптер и сертификат сервера, при необходимости создаст профиль EAP-TTLS/PAP и запустит подключение."),
+                Stack(2,
+                    BigCommand(Icons.Network(), "Подключиться",
+                        "При первом входе Windows запросит логин и пароль УлГТУ и сохранит их для повторных подключений.",
+                        nav.Check, hot: true),
+                    option,
+                    modeMessage is null ? null : Note(modeWarning ? OrbKind.Warn : OrbKind.Info, modeMessage),
+                    resetMode ? HelpLink("Сбросить на ручное подключение", () => nav.SetAutoConnect(false)) : null),
+                BigCommand(Icons.Network(bolt: true), "Связь есть, но рвётся: найти причину",
+                    "Мастер прочитает журнал Windows за последние 10 минут и оценит сигнал.", nav.Diagnose),
+                BigCommand(Icons.Log(), "Журнал попыток",
+                    "Прошлые подключения, их исход и рекомендации. Хранится только на этом компьютере.", () => nav.Journal())),
+            [new("Импорт сертификата", nav.StartCertificateImport), new("Отмена", nav.Close)], Help: nav.Help);
+    }
+
+    public static WizardScreen SavingConnectionMode() => new(
+        Stack(12, Instr("Режим подключения"), P("Сохраняю выбранный режим…"), Marquee(true)), []);
 
     // ---------- проверка ----------
 
@@ -104,6 +128,7 @@ public static class Screens
                     ["Метод", "EAP-TTLS / PAP"],
                     ["Имя сервера", target.ServerName],
                     ["Отпечаток сервера", Short(Thumbprint.ToProfileFormat(target.ServerThumbprint))],
+                    ["Режим подключения", target.AutoConnect ? "автоматически" : "вручную"],
                     ["Запрос подтверждения", "запрещён"],
                     ["Данные для входа", "сохраняет Windows"]], widths: [190, 0]),
                 Note(OrbKind.Info, "Профиль запишется для текущего пользователя, затем мастер перечитает его и сверит."));
@@ -127,6 +152,8 @@ public static class Screens
         null => "нет",
         "true" => "да",
         "false" => "нет",
+        "auto" => "автоматически",
+        "manual" => "вручную",
         _ => Short(v),
     };
 
@@ -248,7 +275,9 @@ public static class Screens
     private static WizardScreen Connected(WizardOutcome o, INavigator nav) => new(
         Stack(12, [
             Head(OrbKind.Ok, "Подключено к USTU_CORP", "Сертификат сервера проверен, IP-адрес получен."),
-            P("Профиль USTU_CORP настроен. В следующий раз выберите USTU_CORP в списке сетей Windows: мастер для этого не нужен."),
+            P(o.Target?.AutoConnect is true
+                ? "Профиль USTU_CORP настроен. В зоне сети Windows сможет подключаться автоматически."
+                : "Профиль USTU_CORP настроен. В следующий раз выберите USTU_CORP в списке сетей Windows: мастер для этого не нужен."),
             Note(OrbKind.Info, "Если связь начнёт рваться, запустите мастер и выберите «Связь есть, но рвётся: найти причину»."),
             JournalNote(o),
             .. (o.Notes ?? []).Where(n => !IsCoveredByJournalWarning(n, o.JournalWarning)).Distinct().Take(2).Select(n => (UIElement)Note(OrbKind.Warn, n)),

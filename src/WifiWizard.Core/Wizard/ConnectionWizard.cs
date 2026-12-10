@@ -64,6 +64,8 @@ public sealed record CertificateImportResult(
 
 public enum ConnectStep { ProfileReady, ConnectStarted, Authenticating, WaitingForIp }
 
+public sealed record ConnectionModeChange(bool Saved, string Message);
+
 public sealed record ConnectProgress(ConnectStep Step, DateTimeOffset Time, string? Detail = null, bool ProfileWritten = false);
 
 /// <summary>Сроки ожидания: пользователь вводит логин и пароль в окне Windows, поэтому общий срок большой.</summary>
@@ -74,7 +76,7 @@ public sealed record WizardTimings(TimeSpan ConnectTimeout, TimeSpan IpTimeout, 
 
 /// <summary>
 /// Сценарий мастера без интерфейса (Activity «Подключение» ЛР 2): проверка, профиль, подключение, диагностика, журнал.
-/// Профиль меняется по команде пользователя. Подключение запускается только в ConnectAsync.
+/// Профиль меняется по команде пользователя. В режиме auto Windows может сама начать вход.
 /// </summary>
 public sealed class ConnectionWizard(
     IWlanApi wlan,
@@ -87,13 +89,72 @@ public sealed class ConnectionWizard(
     ICaPublicationSource caSource,
     TimeProvider clock,
     WizardTimings? timings = null,
-    IServerCertificateStore? certificateStore = null)
+    IServerCertificateStore? certificateStore = null,
+    IConnectionModeStore? connectionModeStore = null)
 {
     private readonly WizardTimings _t = timings ?? WizardTimings.Default;
 
     private ServerCertificateSelection ReadServerCertificate() =>
         certificateStore?.ReadCurrent(clock.GetLocalNow().DateTime)
         ?? new(TrustAnchor.CheckConfirmedServer(clock.GetLocalNow().DateTime), Imported: false);
+
+    public bool ReadAutoConnect() => connectionModeStore?.ReadAutoConnect() ?? false;
+
+    public ConnectionModeChange SetAutoConnect(bool enabled)
+    {
+        if (connectionModeStore is null)
+            return new(false, "Хранилище настройки подключения недоступно.");
+
+        var saved = false;
+        try
+        {
+            using var lease = certificateStore?.AcquireProfileUpdate();
+            connectionModeStore.SaveAutoConnect(enabled);
+            saved = true;
+            var selection = ReadServerCertificate();
+            if (selection.Target is not { } target) return new(true, ConnectionModePending);
+
+            var adapters = wlan.GetInterfaces();
+            if (adapters.Any(IsConnectionInProgress)) return new(true, ConnectionModePending);
+
+            var desired = target with { AutoConnect = enabled };
+            var previous = target with { AutoConnect = !enabled };
+            var found = false;
+            var pending = false;
+            var journalWarnings = new List<string>();
+            foreach (var adapter in adapters)
+            {
+                var status = profiles.Inspect(adapter.Id, desired);
+                if (status.State == ProfileState.Absent) continue;
+                found = true;
+                if (status.IsUpToDate) continue;
+                // Настройка меняет режим уже настроенного профиля. Остальные расхождения
+                // мастер показывает пользователю при полной проверке.
+                if (!profiles.Inspect(adapter.Id, previous).IsUpToDate)
+                {
+                    pending = true;
+                    continue;
+                }
+                var apply = profiles.Apply(adapter.Id, desired);
+                TryRecordProfileApply(apply, clock.GetLocalNow(), desired, adapter.Id, journalWarnings);
+                pending |= apply.Outcome is ApplyOutcome.NotApplied or ApplyOutcome.AppliedButRejected;
+            }
+            var message = found && !pending
+                ? "Режим подключения сохранён в профиле USTU_CORP."
+                : ConnectionModePending;
+            return new(true, FormatJournalWarning(journalWarnings) is { } warning ? message + " " + warning : message);
+        }
+        catch (Exception ex) when (IsConnectionModeStorageError(ex) || ex is WlanException)
+        {
+            return new(saved, saved ? ConnectionModePending : "Не удалось сохранить режим подключения. " + ex.Message);
+        }
+    }
+
+    private const string ConnectionModePending =
+        "Выбор сохранён. Windows получит его при следующей записи профиля USTU_CORP.";
+
+    private static bool IsConnectionModeStorageError(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or InvalidDataException;
 
     /// <summary>Только чтение: адаптер, служба, видимость сети, сертификат, УЦ на сайте, профиль.</summary>
     public async Task<SystemCheckResult> CheckAsync(CancellationToken ct = default)
@@ -132,7 +193,7 @@ public sealed class ConnectionWizard(
         }
 
         var selection = ReadServerCertificate();
-        var target = selection.Target;
+        var target = selection.Target is { } checkedTarget ? checkedTarget with { AutoConnect = ReadAutoConnect() } : null;
         ProfileStatus? profile = null;
         if (picked is not null)
         {
@@ -219,11 +280,18 @@ public sealed class ConnectionWizard(
         }
         using (lease)
         {
+            bool autoConnect;
+            try { autoConnect = ReadAutoConnect(); }
+            catch (Exception ex) when (IsConnectionModeStorageError(ex))
+            {
+                return new(CertificateImportStatus.Rejected, "Не удалось прочитать режим подключения.", Notes: [ex.Message]);
+            }
             var selection = certificateStore.Import(path, clock.GetLocalNow().DateTime);
             var cert = selection.Certificate;
-            if (selection.Target is not { } target)
+            if (selection.Target is not { } importedTarget)
                 return new(CertificateImportStatus.Rejected, selection.Error ?? "Сертификат сервера не прошёл проверку.",
                     cert, cert?.Problems);
+            var target = importedTarget with { AutoConnect = autoConnect };
 
             var savedAt = clock.GetLocalNow();
             WlanInterfaceInfo? adapter;
@@ -232,7 +300,7 @@ public sealed class ConnectionWizard(
                 var adapters = wlan.GetInterfaces();
                 if (adapters.Any(IsConnectingOrUsingUstu))
                     return new(CertificateImportStatus.ProfilePending,
-                        "Сертификат сохранён. Профиль обновится при следующей попытке подключения, когда Wi-Fi освободится.", cert);
+                        "Сертификат сохранён. Когда Wi-Fi освободится, запустите подключение через мастер, чтобы обновить профиль.", cert);
                 adapter = adapters.FirstOrDefault();
             }
             catch (WlanException ex)
@@ -374,12 +442,21 @@ public sealed class ConnectionWizard(
         }
 
         var selection = ReadServerCertificate();
-        if (selection.Target is not { } target)
+        if (selection.Target is not { } verifiedTarget)
             return new(WizardOutcomeKind.ProfileRejected,
                 Error: selection.Error ?? "Сертификат сервера не прошёл проверку. Импортируйте действующий файл.",
                 Notes: selection.Certificate?.Problems);
+        ProfileTarget target;
+        try { target = verifiedTarget with { AutoConnect = ReadAutoConnect() }; }
+        catch (Exception ex) when (IsConnectionModeStorageError(ex))
+        {
+            return new(WizardOutcomeKind.ProfileRejected, Error: "Не удалось прочитать режим подключения.", Notes: [ex.Message]);
+        }
         if (expectedTarget is not null && target != expectedTarget)
-            return new(WizardOutcomeKind.ProfileRejected, Error: "Сертификат изменился после проверки. Запустите проверку компьютера снова.");
+            return new(WizardOutcomeKind.ProfileRejected,
+                Error: target.AutoConnect != expectedTarget.AutoConnect
+                    ? "Режим подключения изменился после проверки. Запустите проверку компьютера снова."
+                    : "Сертификат изменился после проверки. Запустите проверку компьютера снова.");
 
         ct.ThrowIfCancellationRequested();
         var apply = profiles.Apply(interfaceId, target);
@@ -396,7 +473,23 @@ public sealed class ConnectionWizard(
             TryAppendLog(new(started, target.Ssid, interfaceId, version, false, AttemptResult.Failed, null, Cancelled));
             ct.ThrowIfCancellationRequested();
         }
-        try { wlan.Connect(interfaceId, target.ProfileName); }
+        try
+        {
+            var startExplicitly = true;
+            if (target.AutoConnect)
+            {
+                var connection = wlan.GetCurrentConnection(interfaceId);
+                startExplicitly = !MatchesTargetAttempt(connection, target);
+                if (startExplicitly && wlan.GetInterfaces().Any(a => a.Id == interfaceId && IsConnectionInProgress(a)))
+                {
+                    if (connection is not null || !HasTargetStartEvent(interfaceId, target.Ssid, started))
+                        return new(WizardOutcomeKind.ProfileRejected, ProfileVersion: version, Error: WaitForConnection,
+                            JournalWarning: FormatJournalWarning(journalWarnings));
+                    startExplicitly = false;
+                }
+            }
+            if (startExplicitly) wlan.Connect(interfaceId, target.ProfileName);
+        }
         catch (WlanException ex)
         {
             TryAppendLog(new(started, target.Ssid, interfaceId, version, false, AttemptResult.Failed, ex.Code.ToString(), ex.Message), journalWarnings);
@@ -438,7 +531,7 @@ public sealed class ConnectionWizard(
                     {
                         TryAppendLog(new(started, target.Ssid, interfaceId, version, false, AttemptResult.Connected, null), journalWarnings);
                         return new(WizardOutcomeKind.Connected, Notes: MergeNotes(null, journalWarnings),
-                            ProfileVersion: version, JournalWarning: FormatJournalWarning(journalWarnings));
+                            ProfileVersion: version, Target: target, JournalWarning: FormatJournalWarning(journalWarnings));
                     }
                     connectedAt ??= elapsed.Elapsed;
                     progress?.Report(new(ConnectStep.WaitingForIp, clock.GetLocalNow()));
@@ -456,6 +549,22 @@ public sealed class ConnectionWizard(
 
         return Diagnose(interfaceId, started, version, AttemptResult.Failed, failure, target,
             failureSince: started, journalWarnings: journalWarnings);
+    }
+
+    private static bool MatchesTargetAttempt(WlanConnectionInfo? connection, ProfileTarget target) =>
+        connection is not null && connection.Ssid == target.Ssid
+        && (connection.ProfileName is null || connection.ProfileName == target.ProfileName)
+        && connection.State is WlanInterfaceState.Connected or WlanInterfaceState.Associating
+            or WlanInterfaceState.Authenticating or WlanInterfaceState.Discovering;
+
+    private bool HasTargetStartEvent(Guid interfaceId, string ssid, DateTimeOffset started)
+    {
+        try
+        {
+            return events.Read(started).LastOrDefault(e => e.Time >= started && e.InterfaceId == interfaceId
+                && e.Id == WlanEventInterpreter.ConnectionStarted)?.Ssid == ssid;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
     }
 
     private ExistingConnection? GetExistingConnection(Guid interfaceId)

@@ -8,11 +8,11 @@
 
 ## Запуск
 
-[Скачайте EXE для Windows 11 x64](https://github.com/eegov/WiFiWizard/releases/download/v0.1.0/WifiWizard-v0.1.0-win-x64-single.exe) и запустите файл. .NET уже входит в сборку.
-
-Если выбрали [ZIP](https://github.com/eegov/WiFiWizard/releases/download/v0.1.0/WifiWizard-v0.1.0-win-x64.zip), распакуйте весь архив и запустите `WifiWizard.exe`.
+[Скачайте EXE для Windows 11 x64](https://github.com/eegov/WiFiWizard/releases/download/v0.1.1/WifiWizard-v0.1.1-win-x64-single.exe) и запустите файл. .NET уже входит в сборку.
 
 В кампусе нажмите «Подключиться». Когда Windows запросит данные входа, введите логин и пароль УлГТУ.
+
+Флажок «Подключаться автоматически» по умолчанию выключен. Если его включить, Windows сможет начать вход в USTU_CORP сама. Мастер запоминает выбор и учитывает его при импорте сертификата.
 
 Если мастер не может прочитать список сетей, разрешите классическим приложениям доступ к расположению в параметрах Windows.
 

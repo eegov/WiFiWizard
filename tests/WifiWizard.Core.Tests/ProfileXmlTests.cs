@@ -33,12 +33,47 @@ public class ProfileXmlTests
         Assert.Equal("USTU_CORP", p.Ssid);
     }
 
-    [Fact]
-    public void Generated_profile_round_trips_and_verifies()
+    [Theory]
+    [InlineData(false, "manual")]
+    [InlineData(true, "auto")]
+    public void Generated_profile_round_trips_and_verifies(bool autoConnect, string mode)
     {
-        var t = ProfileTarget.UstuCorp(Sha1);
-        var v = ProfileVerifier.Verify(ProfileXmlBuilder.Build(t), t);
+        var t = ProfileTarget.UstuCorp(Sha1) with { AutoConnect = autoConnect };
+        var xml = ProfileXmlBuilder.Build(t);
+        Assert.Equal(mode, ProfileXmlReader.Parse(xml).ConnectionMode);
+        var v = ProfileVerifier.Verify(xml, t);
         Assert.True(v.IsValid, string.Join("\n", v.Mismatches));
+    }
+
+    [Fact]
+    public void Omitted_connection_mode_in_infrastructure_profile_means_automatic()
+    {
+        var manual = ProfileTarget.UstuCorp(Sha1);
+        var automatic = manual with { AutoConnect = true };
+        var profile = ProfileXmlBuilder.BuildDocument(automatic);
+        profile.Root!.Element(XName.Get("connectionMode", W))!.Remove();
+        var xml = profile.ToString();
+
+        Assert.True(ProfileVerifier.Verify(xml, automatic).IsValid);
+        var mismatch = Assert.Single(ProfileVerifier.Verify(xml, manual).Mismatches);
+        Assert.Equal("Режим подключения", mismatch.Parameter);
+        Assert.Equal("auto", mismatch.Actual);
+    }
+
+    [Theory]
+    [InlineData("manual")]
+    [InlineData("")]
+    [InlineData("automatic")]
+    public void Automatic_target_rejects_wrong_explicit_connection_mode(string mode)
+    {
+        var t = ProfileTarget.UstuCorp(Sha1) with { AutoConnect = true };
+        var profile = ProfileXmlBuilder.BuildDocument(t);
+        profile.Root!.Element(XName.Get("connectionMode", W))!.Value = mode;
+
+        var mismatch = Assert.Single(ProfileVerifier.Verify(profile.ToString(), t).Mismatches);
+        Assert.Equal("Режим подключения", mismatch.Parameter);
+        Assert.Equal("auto", mismatch.Expected);
+        Assert.Equal(mode, mismatch.Actual);
     }
 
     [Theory]

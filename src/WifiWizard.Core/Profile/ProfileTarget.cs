@@ -8,6 +8,10 @@ public sealed record ProfileTarget(string ProfileName, string Ssid, string Serve
     public const string UstuSsid = "USTU_CORP";
     public const string UstuServerName = "wifi.ulstu.ru";
 
+    public bool AutoConnect { get; init; }
+
+    internal string ConnectionMode => AutoConnect ? "auto" : "manual";
+
     /// <summary>Профиль мастера: имя совпадает с SSID, чтобы повторный запуск обновлял тот же профиль.</summary>
     public static ProfileTarget UstuCorp(string serverThumbprint) =>
         new(UstuSsid, UstuSsid, UstuServerName, Thumbprint.Normalize(serverThumbprint));

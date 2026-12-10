@@ -20,6 +20,7 @@ public static class Snapshots
     private sealed class NoNav : INavigator
     {
         public void Main() { }
+        public void SetAutoConnect(bool enabled) { }
         public void Check() { }
         public void Profile() { }
         public void StartConnect() { }
@@ -94,6 +95,9 @@ public static class Snapshots
         var screens = new (string Name, WizardScreen Screen)[]
         {
             ("Main", Screens.Welcome(nav)),
+            ("MainAutoConnect", Screens.Welcome(nav, autoConnect: true)),
+            ("MainResetConnectionMode", Screens.Welcome(nav, null, "Сохранённый режим подключения повреждён.",
+                modeWarning: true, resetMode: true)),
             ("CertificateImport", Screens.CertificateImport(nav)),
             ("CertificateImporting", Screens.ImportingCertificate(animate: false)),
             ("CertificateImported", Screens.CertificateImportOutcome(importOk, nav)),
@@ -103,6 +107,8 @@ public static class Snapshots
             ("Profile", Screens.Profile(profile, target, nav)),
             ("Connect", Screens.Connecting(connecting, nav, animate: false)),
             ("ConnectIp", Screens.Connecting(connecting with { SignedIn = true }, nav, animate: false)),
+            ("ConnectedAutoConnect", Screens.Outcome(new(WizardOutcomeKind.Connected, Target: target with { AutoConnect = true }),
+                unstable: false, engine.Rules, nav)),
             ("CertFail", Screens.Outcome(cert, false, engine.Rules, nav)),
             ("NeedData", Screens.Outcome(need, false, engine.Rules, nav)),
             ("NoRec", Screens.Outcome(noRec, true, engine.Rules, nav)),

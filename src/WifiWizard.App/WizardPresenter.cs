@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO;
 using System.Windows;
 using Microsoft.Win32;
 using WifiWizard.Core.Diagnosis;
@@ -8,7 +9,7 @@ using WifiWizard.Core.Wizard;
 
 namespace WifiWizard.App;
 
-/// <summary>Переходы мастера на реальных службах. Запись профиля и подключение только по кнопке пользователя.</summary>
+/// <summary>Переходы мастера на реальных службах.</summary>
 public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard, RuleBase rules, string? journalPath, Action close) : INavigator
 {
     private const int JournalPageSize = 6;
@@ -17,8 +18,45 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
     private int _generation;
 
     public bool IsImportInProgress { get; private set; }
+    public bool IsConnectionModeChangeInProgress { get; private set; }
 
-    public void Main() { _generation++; Show(Screens.Welcome(this)); }
+    public void Main()
+    {
+        _generation++;
+        ShowWelcome();
+    }
+
+    private void ShowWelcome(string? modeMessage = null, bool modeWarning = false)
+    {
+        try { Show(Screens.Welcome(this, wizard.ReadAutoConnect(), modeMessage, modeWarning)); }
+        catch (InvalidDataException ex)
+        {
+            Show(Screens.Welcome(this, null, modeMessage ?? ex.Message, modeWarning: true, resetMode: true));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Show(Screens.Welcome(this, null, "Не удалось прочитать режим подключения. " + ex.Message, modeWarning: true));
+        }
+    }
+
+    public async void SetAutoConnect(bool enabled)
+    {
+        if (IsConnectionModeChangeInProgress || IsImportInProgress) return;
+        IsConnectionModeChangeInProgress = true;
+        _check = null;
+        var gen = ++_generation;
+        try
+        {
+            Show(Screens.SavingConnectionMode());
+            var result = await Task.Run(() => wizard.SetAutoConnect(enabled));
+            if (gen == _generation) ShowWelcome(result.Message, modeWarning: !result.Saved);
+        }
+        catch (Exception ex)
+        {
+            if (gen == _generation) ShowWelcome("Не удалось изменить режим подключения. " + ex.Message, modeWarning: true);
+        }
+        finally { IsConnectionModeChangeInProgress = false; }
+    }
 
     public async void Check()
     {

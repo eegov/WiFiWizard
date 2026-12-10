@@ -42,7 +42,9 @@ public static class ProfileVerifier
         Eq("Имя профиля", t.ProfileName, p.ProfileName);
         Eq("SSID", t.Ssid, p.Ssid);
         Eq("Тип сети", "ESS", p.ConnectionType);
-        Eq("Режим подключения", "manual", p.ConnectionMode);
+        // Если connectionMode не задан, для инфраструктурной сети применяется auto.
+        var connectionMode = p.ConnectionMode ?? (p.ConnectionType == "ESS" ? "auto" : null);
+        Eq("Режим подключения", t.ConnectionMode, connectionMode);
         // autoSwitch по схеме по умолчанию false: отсутствие элемента допустимо.
         EqB("Автопереключение", false, p.AutoSwitch ?? false);
         Eq("Тип безопасности", "WPA2", p.Authentication);

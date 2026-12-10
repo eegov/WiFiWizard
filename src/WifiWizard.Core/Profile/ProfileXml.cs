@@ -27,7 +27,7 @@ public static class ProfileXmlBuilder
                 new XElement(w + "name", t.ProfileName),
                 new XElement(w + "SSIDConfig", new XElement(w + "SSID", new XElement(w + "name", t.Ssid))),
                 new XElement(w + "connectionType", "ESS"),
-                new XElement(w + "connectionMode", "manual"),
+                new XElement(w + "connectionMode", t.ConnectionMode),
                 new XElement(w + "autoSwitch", "false"),
                 new XElement(w + "MSM",
                     new XElement(w + "security",

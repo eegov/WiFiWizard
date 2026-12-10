@@ -59,6 +59,31 @@ public sealed class ProfileService(IWlanApi wlan) : IProfileService
         catch (WlanException ex) { return new(ApplyOutcome.NotApplied, new(ProfileState.Absent, null, null), ex.Message); }
         if (before.IsUpToDate) return new(ApplyOutcome.AlreadyUpToDate, before, null);
 
+        if (!target.AutoConnect) return WriteAndVerify(interfaceId, target, before);
+
+        // Windows может начать вход сразу после записи auto. Сначала сверяем
+        // полный профиль с выключенным автоподключением.
+        var manual = target with { AutoConnect = false };
+        var prepared = Apply(interfaceId, manual);
+        if (prepared.Outcome is ApplyOutcome.NotApplied or ApplyOutcome.AppliedButRejected) return prepared;
+
+        var automatic = WriteAndVerify(interfaceId, target, prepared.Status);
+        if (automatic.Outcome == ApplyOutcome.NotApplied)
+            return prepared.ProfileWasWritten
+                ? new(ApplyOutcome.AppliedButRejected, new(ProfileState.Different, null, prepared.Status.Version),
+                    automatic.Error + " Проверенный ручной режим остался в профиле.")
+                : automatic;
+        if (automatic.Outcome != ApplyOutcome.AppliedButRejected) return automatic;
+
+        var rollback = WriteAndVerify(interfaceId, manual, automatic.Status);
+        return rollback.Outcome == ApplyOutcome.AppliedAndVerified
+            ? new(ApplyOutcome.AppliedButRejected, new(ProfileState.Different, null, rollback.Status.Version),
+                "Автоматический режим не прошёл сверку. Восстановлен проверенный ручной режим.")
+            : automatic with { Error = automatic.Error + " Не удалось восстановить проверенный ручной режим. " + rollback.Error };
+    }
+
+    private ProfileApplyResult WriteAndVerify(Guid interfaceId, ProfileTarget target, ProfileStatus before)
+    {
         try { wlan.SetProfile(interfaceId, ProfileXmlBuilder.Build(target)); }
         catch (WlanException ex) { return new(ApplyOutcome.NotApplied, before, ex.Message); }
 
