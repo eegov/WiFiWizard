@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:local="clr-namespace:WifiWizard.App"
         Title="Мастер подключения к USTU_CORP"
+        Icon="Assets/WifiWizard.ico"
         Width="800" Height="600" ResizeMode="NoResize" WindowStartupLocation="CenterScreen"
         WindowStyle="None" AllowsTransparency="True" Background="Transparent" ShowInTaskbar="True">
     <local:AquariumShell x:Name="Shell"/>

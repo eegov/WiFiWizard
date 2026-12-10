@@ -13,7 +13,7 @@ internal static class Ns
     public static readonly XNamespace Ttls = "http://www.microsoft.com/provisioning/EapTtlsConnectionPropertiesV1";
 }
 
-/// <summary>Генерация XML профиля USTU_CORP по образцу wifi-test/USTU_CORP-TTLS-correct.xml.</summary>
+/// <summary>Генерация XML профиля USTU_CORP.</summary>
 public static class ProfileXmlBuilder
 {
     public const int EapTypeTtls = 21;
@@ -38,7 +38,7 @@ public static class ProfileXmlBuilder
                         new XElement(w + "PMKCacheMode", "disabled"),
                         new XElement(o + "OneX",
                             new XAttribute("xmlns", o.NamespaceName),
-                            new XElement(o + "cacheUserData", "false"),
+                            new XElement(o + "cacheUserData", "true"),
                             new XElement(o + "authMode", "user"),
                             new XElement(o + "EAPConfig",
                                 new XElement(h + "EapHostConfig",
@@ -124,7 +124,9 @@ public static class ProfileXmlReader
             Encryption: Text(auth?.Element(w + "encryption")),
             UseOneX: Bool(auth?.Element(w + "useOneX")),
             PmkCacheMode: Text(security?.Element(w + "PMKCacheMode")),
-            CacheUserData: Bool(oneX?.Element(o + "cacheUserData")),
+            CacheUserData: oneX is not null && oneX.Element(o + "cacheUserData") is null
+                ? true // Значение OneX по умолчанию.
+                : Bool(oneX?.Element(o + "cacheUserData")),
             AuthMode: Text(oneX?.Element(o + "authMode")),
             EapType: Int(method?.Element(e + "Type")),
             EapVendorId: Int(method?.Element(e + "VendorId")),

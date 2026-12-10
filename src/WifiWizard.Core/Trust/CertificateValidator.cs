@@ -44,10 +44,8 @@ public static class CertificateValidator
             if (!built)
             {
                 var statuses = chain.ChainStatus.Select(s => s.Status)
-                    .Where(s => s != X509ChainStatusFlags.NotTimeValid) // срок уже сообщён выше
                     .Distinct().ToList();
-                if (statuses.Count > 0)
-                    problems.Add("Цепочка до УЦ УлГТУ не построена: " + string.Join(", ", statuses) + ".");
+                problems.Add("Цепочка до УЦ УлГТУ не построена: " + string.Join(", ", statuses) + ".");
             }
             if (root is null || !root.RawData.AsSpan().SequenceEqual(anchor.RawData))
                 problems.Add("Сертификат выдан не УЦ УлГТУ.");

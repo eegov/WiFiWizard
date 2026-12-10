@@ -7,10 +7,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>WifiWizard</AssemblyName>
+    <ApplicationIcon>Assets\WifiWizard.ico</ApplicationIcon>
     <RootNamespace>WifiWizard.App</RootNamespace>
   </PropertyGroup>
 
   <ItemGroup>
+    <Resource Include="Assets\WifiWizard.ico" />
     <ProjectReference Include="..\WifiWizard.Core\WifiWizard.Core.csproj" />
     <ProjectReference Include="..\WifiWizard.Windows\WifiWizard.Windows.csproj" />
   </ItemGroup>

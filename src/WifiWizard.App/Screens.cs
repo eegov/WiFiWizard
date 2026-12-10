@@ -19,9 +19,13 @@ public interface INavigator
     void Check();
     void Profile();
     void StartConnect();
+    void OpenWifiSettings();
     void CancelConnect();
+    void StartCertificateImport();
+    void OpenCertificateSupport();
+    void ChooseServerCertificate();
     void Diagnose();
-    void Journal(int selected = 0);
+    void Journal(int page = 0, long? throughId = null);
     void Help();
     void Close();
 }
@@ -42,13 +46,13 @@ public static class Screens
             Instr("Подключение к сети УлГТУ USTU_CORP"),
             P("Мастер проверит адаптер и сертификат сервера, при необходимости создаст профиль EAP-TTLS/PAP и запустит подключение."),
             BigCommand(Icons.Network(), "Подключиться",
-                "Логин и пароль вы введёте в окне Windows. Если подключиться не получится, мастер подскажет, что проверить в первую очередь.",
+                "При первом входе Windows запросит логин и пароль УлГТУ и сохранит их для повторных подключений.",
                 nav.Check, hot: true),
             BigCommand(Icons.Network(bolt: true), "Связь есть, но рвётся: найти причину",
                 "Мастер прочитает журнал Windows за последние 10 минут и оценит сигнал.", nav.Diagnose),
             BigCommand(Icons.Log(), "Журнал попыток",
                 "Прошлые подключения, их исход и рекомендации. Хранится только на этом компьютере.", () => nav.Journal())),
-        [new("Отмена", nav.Close)], Back: null, Stage: -1, Help: nav.Help);
+        [new("Импорт сертификата", nav.StartCertificateImport), new("Отмена", nav.Close)], Back: null, Stage: -1, Help: nav.Help);
 
     // ---------- проверка ----------
 
@@ -68,7 +72,8 @@ public static class Screens
         foreach (var n in r.Notes.Distinct().Take(3)) notes.Add(Note(OrbKind.Info, n));
 
         WizardButton next;
-        if (!r.CanConnect) next = new("Далее", null, true, false);
+        if (r.Target is null) next = new("Импорт сертификата", nav.StartCertificateImport, true);
+        else if (!r.CanConnect) next = new("Далее", null, true, false);
         else if (r.Profile is { IsUpToDate: true }) next = new("Подключиться", nav.StartConnect, true);
         else next = new("Далее", nav.Profile, true);
 
@@ -100,7 +105,7 @@ public static class Screens
                     ["Имя сервера", target.ServerName],
                     ["Отпечаток сервера", Short(Thumbprint.ToProfileFormat(target.ServerThumbprint))],
                     ["Запрос подтверждения", "запрещён"],
-                    ["Сохранение пароля", "нет"]], widths: [190, 0]),
+                    ["Данные для входа", "сохраняет Windows"]], widths: [190, 0]),
                 Note(OrbKind.Info, "Профиль запишется для текущего пользователя, затем мастер перечитает его и сверит."));
         }
         else
@@ -133,28 +138,77 @@ public static class Screens
         return $"{n} {w}";
     }
 
+    // ---------- импорт сертификата ----------
+
+    public static WizardScreen CertificateImport(INavigator nav) => new(
+        Stack(12,
+            Instr("Импорт сертификата сервера"),
+            P("Если файла нет, запросите у отдела телекоммуникаций УлГТУ (ctc@ulstu.ru) публичный сертификат сервера EAP-TTLS для USTU_CORP (wifi.ulstu.ru) в формате .cer."),
+            HelpLink("Контакты отдела телекоммуникаций УлГТУ", nav.OpenCertificateSupport),
+            P("В разделе сертификатов на сайте УлГТУ опубликован корневой сертификат УЦ. Для импорта нужен сертификат сервера."),
+            P("Мастер проверит имя сервера, срок действия и цепочку до встроенного УЦ. Если проверка пройдёт, он сохранит файл и обновит профиль USTU_CORP сейчас или при следующем подключении.")),
+        [new("Выбрать файл…", nav.ChooseServerCertificate, true), new("Отмена", nav.Main)], nav.Main, -1);
+
+    public static WizardScreen ImportingCertificate(bool animate = true) => new(
+        Stack(12,
+            Instr("Импорт сертификата сервера"),
+            P("Проверяю сертификат и профиль USTU_CORP…"),
+            Marquee(animate)),
+        [], null, -1);
+
+    public static WizardScreen CertificateImportOutcome(CertificateImportResult r, INavigator nav)
+    {
+        var (kind, title) = r.Status switch
+        {
+            CertificateImportStatus.ProfileUpdated => (OrbKind.Ok, "Импорт завершён"),
+            CertificateImportStatus.ProfileCurrent => (OrbKind.Ok, "Импорт завершён"),
+            CertificateImportStatus.ProfilePending => (OrbKind.Warn, "Профиль Windows требует проверки"),
+            _ => (OrbKind.Bad, "Сертификат не импортирован"),
+        };
+        var body = Stack(12, [
+            Head(kind, title, r.Message),
+            .. (r.Notes ?? []).Where(n => n != r.Message).Distinct().Select(n => (UIElement)Note(kind, n)),
+        ]);
+        if (r.Status != CertificateImportStatus.Rejected && r.Certificate is { } cert)
+        {
+            var details = Stack(10,
+                Items([
+                    new(OrbKind.Ok, "Сервер", ProfileTarget.UstuServerName),
+                    new(OrbKind.Ok, "Действителен до", cert.NotAfter.ToString("dd.MM.yyyy", Ru)),
+                ]),
+                Subhead("Отпечаток SHA-1"),
+                P(Thumbprint.ToProfileFormat(cert.Thumbprint)));
+            details.Margin = new(0, 12, 0, 0);
+            body.Children.Add(details);
+        }
+        return new(body, [new("Выбрать другой файл…", nav.ChooseServerCertificate), new("Готово", nav.Main, true)], nav.Main, -1);
+    }
+
     // ---------- подключение ----------
 
     public static WizardScreen Connecting(ConnectView v, INavigator nav, bool animate = true)
     {
+        var canOpenWifi = v.StartedAt is not null && !v.SignedIn;
         var rows = new List<Row>
         {
             v.ProfileVersion is null
-                ? new(OrbKind.Unknown, "Профиль", "запись и сверка")
+                ? new(OrbKind.Unknown, "Профиль", "проверка")
                 : new(OrbKind.Ok, v.ProfileWritten ? "Профиль записан и сверен" : "Профиль актуален", "версия " + v.ProfileVersion[..Math.Min(8, v.ProfileVersion.Length)]),
             v.StartedAt is { } t ? new(OrbKind.Ok, "Подключение запущено", t.ToString("HH:mm:ss", Ru)) : new(OrbKind.Unknown, "Подключение", ""),
             v.SignedIn ? new(OrbKind.Ok, "Вход в сеть", "выполнен")
                 : v.StartedAt is null ? new(OrbKind.Unknown, "Вход в сеть", "")
-                : new(OrbKind.Info, "Вход в сеть", "ждём ввода в окне Windows"),
-            v.SignedIn ? new(OrbKind.Info, "Получение IP-адреса", "ждём адрес") : new(OrbKind.Unknown, "Получение IP-адреса", ""),
+                : new(OrbKind.Info, "Вход в сеть", "Windows выполняет вход"),
+            v.SignedIn ? new(OrbKind.Info, "Получение IPv4-адреса", "ждём адрес") : new(OrbKind.Unknown, "Получение IPv4-адреса", ""),
         };
+        var body = Stack(12, Instr("Подключение к USTU_CORP"), Marquee(animate), Items(rows));
+        if (canOpenWifi)
+            body.Children.Add(Note(OrbKind.Info, "Если окно входа не появилось, нажмите «Открыть Wi-Fi Windows», раскройте список доступных сетей и выберите USTU_CORP. Введите логин и пароль, если Windows их запросит."));
+
+        WizardButton cancel = new("Отмена", nav.CancelConnect);
         return new(
-            Stack(12,
-                Instr("Подключение к USTU_CORP"),
-                Marquee(animate),
-                Items(rows),
-                Note(OrbKind.Info, "Введите логин и пароль УлГТУ в окне Windows, которое откроется поверх мастера. Мастер не видит, что вы вводите.")),
-            [new("Далее", null, IsEnabled: false), new("Отмена", nav.CancelConnect)], null, 2);
+            body,
+            canOpenWifi ? [new("Открыть Wi-Fi Windows", nav.OpenWifiSettings), cancel] : [cancel],
+            null, 2);
     }
 
     public static WizardScreen Reading(INavigator nav, bool animate = true) => new(
@@ -162,22 +216,29 @@ public static class Screens
             Instr("Чтение журнала Windows"),
             P("Мастер читает журнал WLAN-AutoConfig за последние 10 минут и качество сигнала. В систему ничего не записывается.", Grey),
             Marquee(animate)),
-        [new("Далее", null, IsEnabled: false), new("Отмена", nav.Main)], null, 3);
+        [new("Далее", null, IsEnabled: false), new("Отмена", nav.Main)], null, -1);
 
     // ---------- результат ----------
 
-    public static WizardScreen Outcome(WizardOutcome o, bool unstable, ProfileTarget target, RuleBase rules, INavigator nav) => o.Kind switch
+    public static WizardScreen Outcome(WizardOutcome o, bool unstable, RuleBase rules, INavigator nav) => o.Kind switch
     {
         WizardOutcomeKind.Connected => Connected(o, nav),
-        WizardOutcomeKind.ProfileRejected => Failure(nav, "Профиль не записан", o.Error ?? "Профиль не прошёл сверку.",
-            "Подключение не запускалось: Windows не получила неправильный профиль.", o.Notes),
-        WizardOutcomeKind.ConnectError => Failure(nav, "Windows не начала подключение", o.Error ?? "Ошибка WlanConnect.",
-            "Профиль записан и сверен. Повторите попытку; если ошибка повторяется, перезапустите Wi-Fi.", null),
-        WizardOutcomeKind.CertificateRejected => CertificateRejected(o, target, nav),
+        WizardOutcomeKind.AlreadyConnected => AlreadyConnected(o.Connection!, nav),
+        WizardOutcomeKind.ProfileRejected => Failure(nav, "Подключение не запущено", o.Error ?? "Профиль не прошёл сверку.",
+            null, o.Notes, o.JournalWarning),
+        WizardOutcomeKind.ConnectError => Failure(nav, "Подключение не запущено", o.Error ?? "Windows сообщила об ошибке.",
+            o.ProfileVersion is null ? null : "Профиль прошёл сверку.", o.Notes, o.JournalWarning),
+        WizardOutcomeKind.CertificateRejected => CertificateRejected(o, unstable, nav),
         WizardOutcomeKind.Ranked => Diagnosis(o, unstable, rules, nav),
-        WizardOutcomeKind.NeedMoreData => NeedData(o, nav),
-        _ => NoRecommendation(o, nav),
+        WizardOutcomeKind.NeedMoreData => NeedData(o, unstable, nav),
+        _ => NoRecommendation(o, unstable, nav),
     };
+
+    private static UIElement? JournalNote(WizardOutcome o) =>
+        o.JournalWarning is { } warning ? Note(OrbKind.Warn, warning) : null;
+
+    private static bool IsCoveredByJournalWarning(string note, string? journalWarning) =>
+        journalWarning is not null && journalWarning.Contains(note, StringComparison.Ordinal);
 
     private static WizardButton[] ResultButtons(INavigator nav, WizardButton? middle = null) =>
         middle is null
@@ -185,47 +246,63 @@ public static class Screens
             : [new("Журнал", () => nav.Journal()), middle, new("Готово", nav.Main, true)];
 
     private static WizardScreen Connected(WizardOutcome o, INavigator nav) => new(
-        Stack(12,
+        Stack(12, [
             Head(OrbKind.Ok, "Подключено к USTU_CORP", "Сертификат сервера проверен, IP-адрес получен."),
             P("Профиль USTU_CORP настроен. В следующий раз выберите USTU_CORP в списке сетей Windows: мастер для этого не нужен."),
-            Note(OrbKind.Info, "Если связь начнёт рваться, запустите мастер и выберите «Связь есть, но рвётся: найти причину».")),
-        ResultButtons(nav), nav.Main, 3);
-
-    private static WizardScreen Failure(INavigator nav, string title, string sub, string text, IReadOnlyList<string>? details) => new(
-        Stack(12, [
-            Head(OrbKind.Bad, title, sub),
-            P(text),
-            .. (details ?? []).Take(4).Select(d => (UIElement)Note(OrbKind.Warn, d)),
+            Note(OrbKind.Info, "Если связь начнёт рваться, запустите мастер и выберите «Связь есть, но рвётся: найти причину»."),
+            JournalNote(o),
+            .. (o.Notes ?? []).Where(n => !IsCoveredByJournalWarning(n, o.JournalWarning)).Distinct().Take(2).Select(n => (UIElement)Note(OrbKind.Warn, n)),
         ]),
         ResultButtons(nav), nav.Main, 3);
 
-    private static WizardScreen CertificateRejected(WizardOutcome o, ProfileTarget target, INavigator nav)
+    public static WizardScreen AlreadyConnected(ExistingConnection current, INavigator nav) => new(
+        Stack(12,
+            Head(OrbKind.Ok, "Вы уже подключены к USTU_CORP", "Мастер оставил текущее подключение активным."),
+            Items([
+                SignalRow(current.SignalQuality),
+                IpRow(current.HasWorkingIpv4),
+            ])),
+        ResultButtons(nav, new("Диагностика связи", nav.Diagnose)), nav.Main, -1);
+
+    private static WizardScreen Failure(INavigator nav, string title, string sub, string? text,
+        IReadOnlyList<string>? details, string? journalWarning = null) => new(
+        Stack(12, [
+            Head(OrbKind.Bad, title, sub),
+            .. (text is null ? Array.Empty<UIElement>() : [P(text)]),
+            .. (details ?? []).Where(d => !IsCoveredByJournalWarning(d, journalWarning)).Distinct().Take(4).Select(d => (UIElement)Note(OrbKind.Warn, d)),
+            journalWarning is { } warning ? Note(OrbKind.Warn, warning) : null,
+        ]),
+        ResultButtons(nav), nav.Main, 3);
+
+    private static WizardScreen CertificateRejected(WizardOutcome o, bool unstable, INavigator nav)
     {
         var code = o.Failure?.Code ?? "код неизвестен";
         return new(
             Stack(12,
                 Head(OrbKind.Bad, "Подключение остановлено", $"Сертификат сервера не прошёл проверку ({code})."),
-                P("Windows прервала подключение до ввода пароля, поэтому пароль не ушёл на чужой сервер. Не вводите его повторно."),
+                P("Windows прервала вход на этапе проверки сертификата, до передачи пароля серверу."),
                 Items([
-                    new(OrbKind.Ok, "Ожидаемый сервер", target.ServerName),
-                    new(OrbKind.Ok, "Ожидаемый отпечаток", Short(Thumbprint.ToProfileFormat(target.ServerThumbprint))),
+                    new(OrbKind.Info, "Ожидаемый сервер", ProfileTarget.UstuServerName),
+                    o.Target is { } target
+                        ? new(OrbKind.Info, "Отпечаток в настройках мастера", Short(Thumbprint.ToProfileFormat(target.ServerThumbprint)))
+                        : new(OrbKind.Unknown, "Отпечаток в настройках мастера", "недоступен"),
                     new(OrbKind.Bad, "Ответ Windows", "EAP " + code)]),
-                P("Убедитесь, что вы в кампусе УлГТУ и подключаетесь к USTU_CORP. Если отказ повторяется, сверьте сертификат с инструкцией УлГТУ."),
-                Note(OrbKind.Info, "При отказе сертификата нечёткая диагностика не выполняется. Попытка записана в журнал.")),
-            ResultButtons(nav), nav.Main, 3);
+                P("Убедитесь, что вы в кампусе УлГТУ и подключаетесь к USTU_CORP. Если УлГТУ заменил сертификат сервера, импортируйте новый файл .cer."),
+                Note(OrbKind.Info, "При отказе сертификата нечёткая диагностика не выполняется."),
+                JournalNote(o)),
+            ResultButtons(nav, new("Импорт сертификата", nav.StartCertificateImport)), nav.Main, unstable ? -1 : 3);
     }
 
     private static WizardScreen Diagnosis(WizardOutcome o, bool unstable, RuleBase rules, INavigator nav)
     {
         var obs = o.Observations!;
-        var title = unstable ? "Связь с USTU_CORP нестабильна" : "Подключиться не удалось";
-        var sub = o.Failure is { } f ? "Windows: " + Lower(f.Description) : "Мастер прочитал журнал Windows за последние 10 минут.";
+        var title = unstable ? "Результат диагностики связи" : "Подключиться не удалось";
+        var sub = o.Failure is { } f ? f.Description : "";
         var chips = new WrapPanel { Margin = new(44, 0, 0, 0) };
-        foreach (var c in Chips(obs)) chips.Children.Add(c);
+        foreach (var c in Chips(obs, unstable)) chips.Children.Add(c);
 
         var recs = o.Diagnosis!.Recommendations.Take(3).Select((r, i) => (UIElement)Kit.Recommendation(i + 1, Advice(r.Check), r.Score));
         var why = Expander("Почему так", RuleExplainer.Explain(rules, o.Diagnosis, obs));
-        var retry = unstable ? new WizardButton("Проверить снова", nav.Diagnose) : new WizardButton("Повторить", nav.Check);
         return new(
             Stack(12, [
                 Head(OrbKind.Warn, title, sub),
@@ -233,32 +310,43 @@ public static class Screens
                 Subhead("Что проверить в первую очередь"),
                 .. recs,
                 why,
-                Note(OrbKind.Info, "Обрывы взяты из журнала Windows WLAN-AutoConfig: Windows ведёт его сама, держать мастер открытым не нужно."),
+                JournalNote(o),
             ]),
-            ResultButtons(nav, retry), nav.Main, 3);
+            ResultButtons(nav, Retry(nav, unstable)), nav.Main, unstable ? -1 : 3);
     }
 
-    private static WizardScreen NeedData(WizardOutcome o, INavigator nav)
+    private static WizardScreen NeedData(WizardOutcome o, bool unstable, INavigator nav)
     {
-        var sub = o.Failure is { } f ? Lower(f.Description).TrimEnd('.') + ", но рекомендацию пока дать нельзя." : "Рекомендацию пока дать нельзя.";
-        sub = char.ToUpper(sub[0], Ru) + sub[1..];
+        var missing = o.Diagnosis!.MissingFeatures.Select(f => f switch
+        {
+            Features.Signal => "качество сигнала",
+            Features.Drops => "число обрывов",
+            Features.Stage => "этап отказа",
+            Features.Ip => "наличие рабочего IPv4-адреса",
+            _ => f,
+        });
         return new(
             Stack(12, [
-                Head(OrbKind.Warn, "Не хватает наблюдений", sub),
+                Head(OrbKind.Warn, "Данных для рекомендации пока мало", o.Failure?.Description ?? ""),
+                P($"Не удалось определить следующие признаки: {string.Join(", ", missing)}."),
                 Items(ObservationRows(o.Observations!)),
-                P("Подойдите в зону покрытия USTU_CORP и соберите наблюдения снова. Если Windows не даёт прочитать сигнал, включите определение местоположения в параметрах."),
-                .. (o.Notes ?? []).Take(2).Select(n => (UIElement)Note(OrbKind.Info, n)),
-                Note(OrbKind.Info, "Отсутствие события не считается доказательством: неизвестный признак остаётся неизвестным."),
+                .. (o.Notes ?? []).Where(n => !IsCoveredByJournalWarning(n, o.JournalWarning)).Distinct().Take(2).Select(n => (UIElement)Note(OrbKind.Info, n)),
+                JournalNote(o),
             ]),
-            ResultButtons(nav, new("Собрать снова", nav.Diagnose)), nav.Main, 3);
+            ResultButtons(nav, Retry(nav, unstable)), nav.Main, unstable ? -1 : 3);
     }
 
-    private static WizardScreen NoRecommendation(WizardOutcome o, INavigator nav) => new(
+    private static WizardScreen NoRecommendation(WizardOutcome o, bool unstable, INavigator nav) => new(
         Stack(12,
-            Head(OrbKind.Info, "Рекомендации нет", "Наблюдения собраны, но ни одно правило не сработало."),
+            Head(OrbKind.Info, unstable ? "Результат диагностики связи" : "Подключиться не удалось",
+                o.Failure?.Description ?? ""),
             Items(ObservationRows(o.Observations!)),
-            P("Повторите подключение позже. Если отказ повторяется, обратитесь в техподдержку УлГТУ и покажите запись из журнала.")),
-        ResultButtons(nav, new("Повторить", nav.Check)), nav.Main, 3);
+            P("По этим наблюдениям правила не предлагают дополнительных проверок."),
+            JournalNote(o)),
+        ResultButtons(nav, Retry(nav, unstable)), nav.Main, unstable ? -1 : 3);
+
+    private static WizardButton Retry(INavigator nav, bool unstable) =>
+        unstable ? new("Проверить снова", nav.Diagnose) : new("Повторить", nav.Check);
 
     private static string Lower(string s) => s.Length == 0 ? s : char.ToLower(s[0], Ru) + s[1..];
 
@@ -266,7 +354,7 @@ public static class Screens
     {
         DiagnosticCheck.Radio => "Радиосвязь: подойдите ближе к точке доступа",
         DiagnosticCheck.Account => "Учётная запись: проверьте логин и пароль",
-        DiagnosticCheck.EapProfile => "Профиль EAP-TTLS: запустите мастер, он восстановит профиль",
+        DiagnosticCheck.EapProfile => "Профиль EAP-TTLS: проверьте настройки перед следующим подключением",
         DiagnosticCheck.IpConfig => "IP-адрес: переподключитесь, затем обратитесь в техподдержку",
         _ => c.ToString(),
     };
@@ -280,11 +368,12 @@ public static class Screens
         _ => s.ToString(),
     };
 
-    private static IEnumerable<FrameworkElement> Chips(ObservationSet o)
+    private static IEnumerable<FrameworkElement> Chips(ObservationSet o, bool unstable)
     {
         yield return o.SignalQuality is { } s ? ObservationChip(s <= 45 ? OrbKind.Warn : OrbKind.Ok, $"Сигнал {s} %") : ObservationChip(OrbKind.Unknown, "Сигнал: неизвестно");
         yield return o.DropCount is { } d ? ObservationChip(d >= 2 ? OrbKind.Warn : OrbKind.Ok, $"Обрывов за 10 мин: {d}") : ObservationChip(OrbKind.Unknown, "Обрывы: неизвестно");
-        yield return o.Stage is { } st ? ObservationChip(OrbKind.Bad, "Этап: " + StageShort(st)) : ObservationChip(OrbKind.Unknown, "Этап: не определён");
+        if (o.Stage is { } st) yield return ObservationChip(OrbKind.Bad, "Этап: " + StageShort(st));
+        else if (!unstable || !o.FailureStageNotApplicable) yield return ObservationChip(OrbKind.Unknown, "Этап: не определён");
         yield return o.HasIpConfig switch
         {
             true => ObservationChip(OrbKind.Ok, "IP-адрес: есть"),
@@ -296,46 +385,70 @@ public static class Screens
 
     private static IEnumerable<Row> ObservationRows(ObservationSet o)
     {
-        yield return o.SignalQuality is { } s
-            ? new(s <= 45 ? OrbKind.Warn : OrbKind.Ok, "Качество сигнала", $"{s} %, {(s <= 45 ? "слабый" : "достаточный")}")
-            : new(OrbKind.Unknown, "Качество сигнала", "неизвестно");
+        yield return SignalRow(o.SignalQuality);
         yield return o.DropCount is { } d ? new(d >= 2 ? OrbKind.Warn : OrbKind.Ok, "Обрывы за 10 минут", d.ToString())
             : new(OrbKind.Unknown, "Обрывы за 10 минут", "неизвестно");
-        yield return new(o.ProfileChanged ? OrbKind.Warn : OrbKind.Ok, "Профиль", o.ProfileChanged ? "изменён после сверки" : "не менялся после сверки");
-        yield return o.Stage is { } st ? new(OrbKind.Ok, "Этап отказа", RuleExplainer.StageName(st)) : new(OrbKind.Unknown, "Этап отказа", "не определён");
+        if (o.ProfileChanged) yield return new(OrbKind.Warn, "Профиль", "отличается от последней проверенной версии");
+        if (!o.FailureStageNotApplicable)
+            yield return o.Stage is { } st ? new(OrbKind.Warn, "Этап отказа", RuleExplainer.StageName(st)) : new(OrbKind.Unknown, "Этап отказа", "не определён");
+        if (o.HasIpConfig is not null) yield return IpRow(o.HasIpConfig);
     }
+
+    private static Row SignalRow(int? signal) => signal is { } s
+        ? new(s <= 45 ? OrbKind.Warn : OrbKind.Info, "Сигнал Wi-Fi", s <= 45 ? $"{s} %, слабый" : $"{s} %")
+        : new(OrbKind.Unknown, "Сигнал Wi-Fi", "неизвестно");
+
+    private static Row IpRow(bool? hasIp) => hasIp switch
+    {
+        true => new(OrbKind.Ok, "Рабочий IPv4-адрес", "получен"),
+        false => new(OrbKind.Warn, "Рабочий IPv4-адрес", "отсутствует"),
+        null => new(OrbKind.Unknown, "Рабочий IPv4-адрес", "не удалось определить"),
+    };
 
     // ---------- журнал ----------
 
-    public static WizardScreen Journal(IReadOnlyList<LoggedAttempt> items, int selected, string? path, INavigator nav)
+    public static WizardScreen Journal(IReadOnlyList<LoggedAttempt> items, int selected, string? path, INavigator nav,
+        int page = 0, bool hasOlder = false, long? throughId = null)
     {
         var children = new List<UIElement>
         {
             Instr("Журнал попыток"),
-            P("Хранится только на этом компьютере. Логины и пароли не записываются.", Grey),
+            P("Подключения и проверки из мастера. Системные события Wi-Fi хранятся в журнале Windows.", Grey),
         };
-        if (items.Count == 0) children.Add(P("Записей пока нет."));
+        if (path is null) children.Add(Note(OrbKind.Warn, "Хранилище журнала недоступно. Записи в этой сессии не сохраняются."));
+        else if (items.Count == 0) children.Add(P("Записей пока нет."));
         else
         {
             selected = Math.Clamp(selected, 0, items.Count - 1);
+            if (page > 0 || hasOlder) children.Add(P($"Страница {page + 1}", Grey));
+            var details = new ContentControl { Content = Details(items[selected]), Focusable = false };
             children.Add(Table(["Время", "Результат", "Код", "Рекомендация"],
-                items.Select(a => new[] { a.StartedAt.ToLocalTime().ToString("dd.MM HH:mm", Ru), ResultName(a.Result), a.FailureCode ?? "", RecText(a) }).ToList(),
-                selected, i => nav.Journal(i), widths: [92, 150, 100, 0], maxHeight: 178));
-            children.Add(Details(items[selected]));
+                items.Select(a => new[] { a.StartedAt.ToLocalTime().ToString("dd.MM HH:mm", Ru), ResultName(a), a.FailureCode ?? "", RecText(a) }).ToList(),
+                selected, i => details.Content = Details(items[i]), widths: [92, 150, 100, 0], maxHeight: 230));
+            children.Add(details);
         }
         if (path is not null) children.Add(P("Файл журнала: " + path, Grey));
-        return new(Stack(12, [.. children]), [new("Закрыть", nav.Main, true)], nav.Main, -1);
+        var buttons = new List<WizardButton>();
+        if (page > 0 || hasOlder)
+        {
+            buttons.Add(new("Более новые", () => nav.Journal(page: page - 1, throughId: throughId), IsEnabled: page > 0));
+            buttons.Add(new("Более ранние", () => nav.Journal(page: page + 1, throughId: throughId), IsEnabled: hasOlder));
+        }
+        buttons.Add(new("Закрыть", nav.Main, true));
+        return new(Stack(12, [.. children]), [.. buttons], nav.Main, -1);
     }
 
-    private static string ResultName(AttemptResult r) => r switch
+    private static string ResultName(LoggedAttempt attempt) => attempt.Result switch
     {
         AttemptResult.ProfileApplied => "Профиль записан",
         AttemptResult.ProfileRejected => "Профиль отклонён",
+        AttemptResult.ProfileWrittenButRejected => "Записан, отклонён",
         AttemptResult.Connected => "Подключено",
+        AttemptResult.Failed when attempt.FailureDescription == ConnectionWizard.Cancelled => "Ожидание отменено",
         AttemptResult.Failed => "Отказ",
         AttemptResult.CertificateRejected => "Отказ сертификата",
-        AttemptResult.Unstable => "Нестабильная связь",
-        _ => r.ToString(),
+        AttemptResult.Unstable => "Диагностика связи",
+        _ => attempt.Result.ToString(),
     };
 
     private static string RecText(LoggedAttempt a)
@@ -349,13 +462,14 @@ public static class Screens
 
     private static FrameworkElement Details(LoggedAttempt a)
     {
-        var what = a.FailureDescription is { } fd ? System.Text.RegularExpressions.Regex.Replace(fd, @"\s*\(0x[0-9A-Fa-f]+\)", "").TrimEnd('.') : ResultName(a.Result);
-        var head = $"{a.StartedAt.ToLocalTime():dd.MM HH:mm}, {Lower(what)}";
+        var what = a.FailureDescription is { } fd ? System.Text.RegularExpressions.Regex.Replace(fd, @"\s*\(0x[0-9A-Fa-f]+\)", "").TrimEnd('.') : ResultName(a);
+        var head = $"{a.StartedAt.ToLocalTime():dd.MM HH:mm:ss}, {Lower(what)}";
         var parts = new List<string>();
         string Obs(string code) => a.Observations.FirstOrDefault(x => x.FeatureCode == code) is { IsKnown: true, Value: { } v } ? v : "неизвестно";
         if (a.Observations.Count > 0)
         {
             var stage = Obs(Features.Stage);
+            if (stage == LoggedObservation.StageNotApplicable) stage = "неприменим";
             if (Enum.TryParse<FailureStage>(stage, out var st)) stage = StageShort(st);
             var ip = Obs(Features.Ip) switch { "true" or "True" => "есть", "false" or "False" => "нет", var x => x };
             parts.Add($"Сигнал {Obs(Features.Signal)} %, обрывов {Obs(Features.Drops)}, этап {stage}, IP {ip}.");
@@ -377,7 +491,7 @@ public static class Screens
             Instr("Чем опасен корневой сертификат УлГТУ в Windows"),
             P("Сертификат из хранилища «Доверенные корневые центры сертификации» Windows считает надёжным для всего, что им подписано: сайтов, программ, почты. Если закрытый ключ этого центра попадёт к посторонним, они смогут выпустить сертификат для любого сайта, и браузер не покажет предупреждения."),
             Subhead("Как мастер обходится без установки"),
-            P("Сертификат сервера wifi.ulstu.ru мастер проверяет по встроенному корню УлГТУ у себя внутри. В профиль USTU_CORP записывается только отпечаток сервера. Windows сверяет его при каждом входе в сеть и при несовпадении прерывает подключение до ввода пароля."),
+            P("Сертификат сервера wifi.ulstu.ru мастер проверяет по встроенному корню УлГТУ. В профиль USTU_CORP записывается отпечаток сервера. Windows сверяет его при полном входе в сеть. При несовпадении Windows прерывает подключение до передачи пароля серверу."),
             Subhead("Если сертификат уже установлен"),
             P("Его можно удалить в оснастке certmgr.msc: «Доверенные корневые центры сертификации», затем «Сертификаты». Мастеру он не нужен.")),
         [new("Закрыть", nav.Main, true)], nav.Main, -1);

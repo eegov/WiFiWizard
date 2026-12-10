@@ -172,10 +172,18 @@ internal sealed class FakeWlan : IWlanApi
 {
     public static readonly Guid Adapter = Guid.Parse("11111111-2222-3333-4444-555555555555");
     public Dictionary<string, string> Profiles { get; } = new();
+    public Dictionary<Guid, Dictionary<string, string>> AdditionalProfiles { get; } = new();
     public WlanConnectionInfo? Connection { get; set; }
+    public Dictionary<Guid, WlanConnectionInfo> AdditionalConnections { get; } = new();
+    public List<WlanInterfaceInfo> AdditionalAdapters { get; } = [];
     public List<WlanNetworkInfo> Networks { get; } = [];
+    public Dictionary<Guid, List<WlanNetworkInfo>> NetworksByAdapter { get; } = new();
+    public Dictionary<Guid, int> NetworkErrorsByAdapter { get; } = new();
     public int SetProfileCalls { get; private set; }
     public int ConnectCalls { get; private set; }
+    public List<Guid> ProfileReadAdapters { get; } = [];
+    public List<Guid> SetProfileAdapters { get; } = [];
+    public List<Guid> ConnectAdapters { get; } = [];
     public Func<string, string>? CorruptOnWrite { get; set; }
     public int? FailWithCode { get; set; }
     public int? ConnectFailCode { get; set; }
@@ -184,34 +192,76 @@ internal sealed class FakeWlan : IWlanApi
     public int? InterfacesError { get; set; }
     public bool NoAdapter { get; set; }
     public Action? OnConnect { get; set; }
+    public Action<Guid>? OnConnectAdapter { get; set; }
 
-    public IReadOnlyList<WlanInterfaceInfo> GetInterfaces() =>
-        InterfacesError is { } e ? throw new WlanException("WlanOpenHandle", e)
-        : NoAdapter ? [] : [new(Adapter, "Fake", WlanInterfaceState.Disconnected)];
+    public IReadOnlyList<WlanInterfaceInfo> GetInterfaces()
+    {
+        if (InterfacesError is { } e) throw new WlanException("WlanOpenHandle", e);
+        if (NoAdapter) return [];
+        var list = new List<WlanInterfaceInfo>
+        {
+            new(Adapter, "Fake", Connection?.State ?? WlanInterfaceState.Disconnected),
+        };
+        var seen = new HashSet<Guid> { Adapter };
+        foreach (var extra in AdditionalAdapters)
+        {
+            if (seen.Add(extra.Id)) list.Add(extra);
+        }
+        foreach (var conn in AdditionalConnections)
+        {
+            if (seen.Add(conn.Key)) list.Add(new(conn.Key, "Fake", conn.Value.State));
+        }
+        return list;
+    }
 
     public WlanConnectionInfo? GetCurrentConnection(Guid interfaceId) =>
-        DenyQuery ? throw new WlanException("WlanQueryInterface", WlanException.AccessDenied) : Connection;
+        DenyQuery ? throw new WlanException("WlanQueryInterface", WlanException.AccessDenied)
+        : interfaceId == Adapter ? Connection : AdditionalConnections.GetValueOrDefault(interfaceId);
 
-    public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId) =>
-        DenyQuery ? throw new WlanException("WlanGetAvailableNetworkList", WlanException.AccessDenied) : Networks;
+    public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId)
+    {
+        if (DenyQuery) throw new WlanException("WlanGetAvailableNetworkList", WlanException.AccessDenied);
+        if (NetworkErrorsByAdapter.TryGetValue(interfaceId, out var code))
+            throw new WlanException("WlanGetAvailableNetworkList", code);
+        if (NetworksByAdapter.TryGetValue(interfaceId, out var byAdapter)) return byAdapter;
+        return interfaceId == Adapter ? Networks : [];
+    }
 
     public int? ProfileReadError { get; set; }
-    public string? GetProfileXml(Guid interfaceId, string profileName) =>
-        ProfileReadError is { } e ? throw new WlanException("WlanGetProfile", e) : Profiles.GetValueOrDefault(profileName);
+    public string? GetProfileXml(Guid interfaceId, string profileName)
+    {
+        ProfileReadAdapters.Add(interfaceId);
+        if (ProfileReadError is { } e) throw new WlanException("WlanGetProfile", e);
+        var map = interfaceId == Adapter ? Profiles : AdditionalProfiles.GetValueOrDefault(interfaceId);
+        return map?.GetValueOrDefault(profileName);
+    }
 
     public void SetProfile(Guid interfaceId, string profileXml)
     {
         SetProfileCalls++;
+        SetProfileAdapters.Add(interfaceId);
         if (FailWithCode is { } c) throw new WlanException("WlanSetProfile", c);
         var name = ProfileXmlReader.Parse(profileXml).ProfileName!;
-        Profiles[name] = CorruptOnWrite?.Invoke(profileXml) ?? profileXml;
+        var xml = CorruptOnWrite?.Invoke(profileXml) ?? profileXml;
+        if (interfaceId == Adapter) Profiles[name] = xml;
+        else
+        {
+            if (!AdditionalProfiles.TryGetValue(interfaceId, out var map))
+            {
+                map = new();
+                AdditionalProfiles[interfaceId] = map;
+            }
+            map[name] = xml;
+        }
     }
 
     public void Connect(Guid interfaceId, string profileName)
     {
         ConnectCalls++;
+        ConnectAdapters.Add(interfaceId);
         if (ConnectFailCode is { } c) throw new WlanException("WlanConnect", c);
         OnConnect?.Invoke();
+        OnConnectAdapter?.Invoke(interfaceId);
     }
 }
 

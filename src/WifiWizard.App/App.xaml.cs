@@ -43,18 +43,25 @@ public partial class App : Application
         try { _log = new SqliteAttemptLog(journalPath, engine.Rules); log = _log; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
         {
-            log = new NullLog();
+            log = new Core.Journal.UnavailableAttemptLog(ex.Message);
             journalPath = null;
         }
 
         var events = new WlanEventLogSource();
         var ip = new IpConfigProbe();
+        var certificatePath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WifiWizard", "server.cer");
         var wizard = new ConnectionWizard(wlan, new ProfileService(wlan), new ObservationCollector(wlan, events, ip, TimeProvider.System),
-            events, ip, log, engine, new HttpCaPublicationSource(), TimeProvider.System);
+            events, ip, log, engine, new HttpCaPublicationSource(), TimeProvider.System,
+            certificateStore: new FileServerCertificateStore(certificatePath));
 
         var window = new MainWindow();
-        var presenter = new WizardPresenter(window.Shell, wizard, wlan, engine.Rules, journalPath, window.Close);
-        window.Closing += (_, _) => presenter.CancelWork();
+        var presenter = new WizardPresenter(window.Shell, wizard, engine.Rules, journalPath, window.Close);
+        window.Closing += (_, args) =>
+        {
+            if (presenter.IsImportInProgress) args.Cancel = true;
+            else presenter.CancelWork();
+        };
         presenter.Main();
         MainWindow = window;
         window.Show();
@@ -76,13 +83,5 @@ public partial class App : Application
         public string? GetProfileXml(Guid interfaceId, string profileName) => throw error;
         public void SetProfile(Guid interfaceId, string profileXml) => throw error;
         public void Connect(Guid interfaceId, string profileName) => throw error;
-    }
-
-    /// <summary>Журнал не открылся: мастер работает, но попытки не сохраняются.</summary>
-    private sealed class NullLog : Core.Journal.IAttemptLog
-    {
-        public long Append(Core.Journal.AttemptRecord record) => 0;
-        public IReadOnlyList<Core.Journal.LoggedAttempt> Recent(int count) => [];
-        public string? LastVerifiedProfileVersion(string ssid, Guid adapterId) => null;
     }
 }

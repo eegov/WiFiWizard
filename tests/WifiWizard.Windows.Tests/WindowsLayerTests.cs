@@ -1,5 +1,11 @@
+using System.Diagnostics;
+using Microsoft.Data.Sqlite;
 using WifiWizard.Core.Diagnosis;
 using WifiWizard.Core.Journal;
+using WifiWizard.Core.Profile;
+using WifiWizard.Core.Trust;
+using WifiWizard.Core.Wizard;
+using WifiWizard.Core.Wlan;
 using WifiWizard.Windows;
 using Xunit;
 
@@ -42,6 +48,23 @@ public sealed class SqliteAttemptLogTests : IDisposable
     }
 
     [Fact]
+    public void Journal_can_page_past_the_previous_fifty_record_limit()
+    {
+        using var log = new SqliteAttemptLog(_path, Rules);
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < 53; i++)
+            log.Append(new(now.AddMinutes(i), "USTU_CORP", Adapter, null, false, AttemptResult.Connected, null));
+
+        var firstPage = log.Recent(3);
+        Assert.Equal([53L, 52L, 51L], firstPage.Select(a => a.Id));
+
+        log.Append(new(now.AddMinutes(54), "USTU_CORP", Adapter, null, false, AttemptResult.Connected, null));
+        var lastPage = log.Recent(6, offset: 50, throughId: firstPage[0].Id);
+        Assert.Equal([3L, 2L, 1L], lastPage.Select(a => a.Id));
+        Assert.Empty(log.Recent(6, offset: 53, throughId: firstPage[0].Id));
+    }
+
+    [Fact]
     public void Rule_tables_are_seeded_once_per_version()
     {
         using (new SqliteAttemptLog(_path, Rules)) { }
@@ -65,7 +88,14 @@ public sealed class SqliteAttemptLogTests : IDisposable
         using var log = new SqliteAttemptLog(_path, Rules);
         log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, "AAAA", false, AttemptResult.ProfileApplied, null));
         log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, null, true, AttemptResult.ProfileRejected, null));
+        log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, null, false,
+            AttemptResult.ProfileWrittenButRejected, null, "Профиль записан, но не прошёл сверку."));
         log.Append(new AttemptRecord(DateTimeOffset.Now, "OTHER", Adapter, "CCCC", false, AttemptResult.Connected, null));
+
+        var attempts = log.Recent(4);
+        Assert.Equal(AttemptResult.ProfileWrittenButRejected, attempts[1].Result);
+        Assert.Null(attempts[1].ProfileVersion);
+        Assert.Equal(AttemptResult.ProfileRejected, attempts[2].Result);
         Assert.Equal("AAAA", log.LastVerifiedProfileVersion("USTU_CORP", Adapter));
         Assert.Null(log.LastVerifiedProfileVersion("USTU_CORP", Guid.NewGuid()));
     }
@@ -81,6 +111,175 @@ public sealed class SqliteAttemptLogTests : IDisposable
         var schema = ((string)c.ExecuteScalar()!).ToLowerInvariant();
         foreach (var word in new[] { "identity", "login", "password", "user", "domain", "mac" })
             Assert.DoesNotContain(word, schema);
+    }
+
+    [Fact]
+    public void Append_times_out_quickly_on_held_sqlite_lock_in_begin_transaction()
+    {
+        using var log = new SqliteAttemptLog(_path, Rules);
+        using (var locker = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _path, Pooling = false }.ToString()))
+        {
+            locker.Open();
+            using var begin = locker.CreateCommand();
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            begin.ExecuteNonQuery();
+
+            var sw = Stopwatch.StartNew();
+            var ex = Assert.Throws<SqliteException>(() =>
+                log.Append(new AttemptRecord(DateTimeOffset.UtcNow, "USTU_CORP", Adapter, null, false, AttemptResult.Connected, null)));
+            sw.Stop();
+
+            Assert.Equal(5, ex.SqliteErrorCode); // SQLITE_BUSY
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"Тайм-аут блокировки слишком долгий: {sw.Elapsed}");
+
+            using var rollback = locker.CreateCommand();
+            rollback.CommandText = "ROLLBACK;";
+            rollback.ExecuteNonQuery();
+        }
+
+        var id = log.Append(new AttemptRecord(DateTimeOffset.UtcNow, "USTU_CORP", Adapter, null, false, AttemptResult.Connected, null));
+        Assert.Equal(id, Assert.Single(log.Recent(1)).Id);
+    }
+
+    [Fact]
+    public void Open_and_reads_time_out_quickly_on_exclusive_lock_without_leaking_handle()
+    {
+        using (new SqliteAttemptLog(_path, Rules)) { }
+        using var log = new SqliteAttemptLog(_path, Rules);
+
+        using (var locker = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _path, Pooling = false }.ToString()))
+        {
+            locker.Open();
+            using var begin = locker.CreateCommand();
+            begin.CommandText = "BEGIN EXCLUSIVE;";
+            begin.ExecuteNonQuery();
+
+            var openSw = Stopwatch.StartNew();
+            var openEx = Assert.Throws<SqliteException>(() => new SqliteAttemptLog(_path, Rules));
+            openSw.Stop();
+            Assert.Equal(5, openEx.SqliteErrorCode);
+            Assert.True(openSw.Elapsed < TimeSpan.FromSeconds(5), $"Тайм-аут открытия слишком долгий: {openSw.Elapsed}");
+
+            var verSw = Stopwatch.StartNew();
+            var verEx = Assert.Throws<SqliteException>(() => log.LastVerifiedProfileVersion("USTU_CORP", Adapter));
+            verSw.Stop();
+            Assert.Equal(5, verEx.SqliteErrorCode);
+            Assert.True(verSw.Elapsed < TimeSpan.FromSeconds(5), $"Тайм-аут чтения версии слишком долгий: {verSw.Elapsed}");
+
+            var recentSw = Stopwatch.StartNew();
+            var recentEx = Assert.Throws<SqliteException>(() => log.Recent(5));
+            recentSw.Stop();
+            Assert.Equal(5, recentEx.SqliteErrorCode);
+            Assert.True(recentSw.Elapsed < TimeSpan.FromSeconds(5), $"Тайм-аут чтения списка слишком долгий: {recentSw.Elapsed}");
+
+            using var rollback = locker.CreateCommand();
+            rollback.CommandText = "ROLLBACK;";
+            rollback.ExecuteNonQuery();
+        }
+    }
+
+    [Fact]
+    public void Non_positive_timeout_is_rejected() =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SqliteAttemptLog(_path, Rules, timeoutSeconds: 0));
+
+    [Fact]
+    public async Task ConnectionWizard_succeeds_with_warning_when_real_sqlite_journal_is_locked()
+    {
+        using var log = new SqliteAttemptLog(_path, Rules);
+        var now = new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.FromHours(4));
+        var wlan = new StubLockedWlan();
+        var events = new StubLockedEvents(now);
+        wlan.OnConnect = () =>
+        {
+            events.Items.Add(new(8001, now.AddSeconds(1), Adapter, "USTU_CORP", "ok", null, null, null));
+            wlan.Connected = new("USTU_CORP", "USTU_CORP", 74, WlanInterfaceState.Connected);
+        };
+        var ip = new StubLockedIp();
+        var clock = new StubLockedClock(now);
+        var wizard = new ConnectionWizard(
+            wlan,
+            new ProfileService(wlan),
+            new ObservationCollector(wlan, events, ip, clock),
+            events,
+            ip,
+            log,
+            new FuzzyInferenceEngine(JsonRuleRepository.Default()),
+            new StubLockedCa(),
+            clock,
+            new WizardTimings(TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(50), TimeSpan.FromMilliseconds(1)));
+
+        using var locker = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = _path, Pooling = false }.ToString());
+        locker.Open();
+        using (var begin = locker.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            begin.ExecuteNonQuery();
+        }
+
+        var sw = Stopwatch.StartNew();
+        var outcome = await wizard.ConnectAsync(Adapter);
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"Подключение ждало блокировку слишком долго: {sw.Elapsed}");
+        Assert.Equal(1, wlan.SetProfileCalls);
+        Assert.Equal(1, wlan.ConnectCalls);
+        Assert.Equal(WizardOutcomeKind.Connected, outcome.Kind);
+        Assert.NotNull(outcome.ProfileVersion);
+        Assert.Contains("Не удалось записать результат в журнал", outcome.JournalWarning);
+        Assert.Contains(outcome.Notes!, n => n.Contains("Не удалось записать результат в журнал"));
+    }
+
+    private sealed class StubLockedWlan : IWlanApi
+    {
+        private string? _profile;
+        public WlanConnectionInfo? Connected { get; set; }
+        public int SetProfileCalls { get; private set; }
+        public int ConnectCalls { get; private set; }
+        public Action? OnConnect { get; set; }
+
+        public IReadOnlyList<WlanInterfaceInfo> GetInterfaces() =>
+            [new(Adapter, "Fake", Connected?.State ?? WlanInterfaceState.Disconnected)];
+
+        public WlanConnectionInfo? GetCurrentConnection(Guid interfaceId) => Connected;
+
+        public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId) =>
+            [new("USTU_CORP", 74, null, false)];
+
+        public string? GetProfileXml(Guid interfaceId, string profileName) => _profile;
+
+        public void SetProfile(Guid interfaceId, string profileXml)
+        {
+            SetProfileCalls++;
+            _profile = profileXml;
+        }
+
+        public void Connect(Guid interfaceId, string profileName)
+        {
+            ConnectCalls++;
+            OnConnect?.Invoke();
+        }
+    }
+
+    private sealed class StubLockedEvents(DateTimeOffset now) : IWlanEventSource
+    {
+        public List<WlanEvent> Items { get; } = [];
+        public IReadOnlyList<WlanEvent> Read(DateTimeOffset since) => Items.Where(e => e.Time >= since).ToList();
+        public DateTimeOffset? OldestEventTime() => now.AddDays(-1);
+    }
+
+    private sealed class StubLockedIp : IIpConfigProbe
+    {
+        public bool? HasWorkingIpv4(Guid interfaceId) => true;
+    }
+
+    private sealed class StubLockedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now.ToUniversalTime();
+    }
+
+    private sealed class StubLockedCa : ICaPublicationSource
+    {
+        public Task<byte[]> FetchAsync(CancellationToken ct) => Task.FromException<byte[]>(new HttpRequestException("offline"));
     }
 }
 

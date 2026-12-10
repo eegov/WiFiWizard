@@ -49,7 +49,7 @@ public static class ProfileVerifier
         Eq("Шифрование", "AES", p.Encryption);
         EqB("802.1X (useOneX)", true, p.UseOneX);
         Eq("Кэш PMK", "disabled", p.PmkCacheMode);
-        EqB("Кэширование учётных данных", false, p.CacheUserData);
+        EqB("Кэширование учётных данных", true, p.CacheUserData);
         Eq("Режим 802.1X", "user", p.AuthMode);
         EqI("Метод EAP (Type)", ProfileXmlBuilder.EapTypeTtls, p.EapType);
         EqI("Метод EAP (VendorId)", 0, p.EapVendorId);

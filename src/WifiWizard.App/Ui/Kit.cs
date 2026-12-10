@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
@@ -192,16 +193,39 @@ public static class Kit
                 Background = r == selected ? selBg : Brushes.Transparent,
                 BorderBrush = r == selected ? selBorder : Brushes.Transparent, BorderThickness = new(1),
             };
-            Grid.SetRow(hit, r + 1);
-            Grid.SetColumnSpan(hit, columns.Length);
-            grid.Children.Add(hit);
             rowBorders.Add(hit);
+            FrameworkElement row = hit;
             if (onSelect is not null)
             {
                 var index = r;
-                hit.Cursor = Cursors.Arrow;
-                hit.MouseLeftButtonUp += (_, _) => onSelect(index);
+                var button = new Button
+                {
+                    Content = hit,
+                    Cursor = Cursors.Hand,
+                    Style = (Style)Application.Current.Resources["Bare"],
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    VerticalContentAlignment = VerticalAlignment.Stretch,
+                };
+                AutomationProperties.SetName(button, string.Join(", ", rows[r].Where(value => value.Length > 0)));
+                button.IsKeyboardFocusedChanged += (_, _) =>
+                    hit.BorderBrush = button.IsKeyboardFocused ? InstructionBlue : index == selected ? selBorder : Brushes.Transparent;
+                button.Click += (_, _) =>
+                {
+                    selected = index;
+                    for (var i = 0; i < rowBorders.Count; i++)
+                    {
+                        rowBorders[i].Background = i == index ? selBg : Brushes.Transparent;
+                        rowBorders[i].BorderBrush = i == index
+                            ? button.IsKeyboardFocused ? InstructionBlue : selBorder
+                            : Brushes.Transparent;
+                    }
+                    onSelect(index);
+                };
+                row = button;
             }
+            Grid.SetRow(row, r + 1);
+            Grid.SetColumnSpan(row, columns.Length);
+            grid.Children.Add(row);
             for (var c = 0; c < columns.Length; c++)
             {
                 var text = rows[r][c];

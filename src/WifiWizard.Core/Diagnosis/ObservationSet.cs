@@ -39,6 +39,9 @@ public sealed record ObservationSet(
     /// <summary>Незапланированные обрывы за 10 минут, не меньше 0.</summary>
     public int? DropCount { get => _drops; init => _drops = CheckDrops(value); }
 
+    /// <summary>Для текущего подключения этап отказа неприменим.</summary>
+    public bool FailureStageNotApplicable { get; init; }
+
     private static int? CheckSignal(int? v) => v is null or (>= 0 and <= 100) ? v
         : throw new ArgumentOutOfRangeException(nameof(SignalQuality), v, "Качество сигнала должно быть от 0 до 100 %.");
 

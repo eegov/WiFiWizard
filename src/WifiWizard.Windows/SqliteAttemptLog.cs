@@ -11,26 +11,49 @@ namespace WifiWizard.Windows;
 /// </summary>
 public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
 {
+    public const int DefaultTimeoutSeconds = 2;
+
     private readonly SqliteConnection _db;
+    private readonly int _timeoutSeconds;
     private readonly string _ruleVersion;
     private readonly Dictionary<int, long> _ruleIds = new();
+    private readonly object _sync = new();
     private SqliteTransaction? _tx;
 
     public static string DefaultPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WifiWizard", "journal.db");
 
-    public SqliteAttemptLog(string path, RuleBase rules)
+    public SqliteAttemptLog(string path, RuleBase rules, int timeoutSeconds = DefaultTimeoutSeconds)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(timeoutSeconds, 1);
+        _timeoutSeconds = timeoutSeconds;
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-        _db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
-        _db.Open();
-        Exec("PRAGMA foreign_keys = ON;");
-        Exec(Schema);
-        _ruleVersion = rules.Version;
-        SeedRules(rules);
+        _db = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path,
+            Pooling = false,
+            DefaultTimeout = timeoutSeconds,
+        }.ToString());
+        try
+        {
+            _db.Open();
+            _db.DefaultTimeout = timeoutSeconds;
+            Exec("PRAGMA foreign_keys = ON;");
+            Exec(Schema);
+            _ruleVersion = rules.Version;
+            SeedRules(rules);
+        }
+        catch
+        {
+            _db.Dispose();
+            throw;
+        }
     }
 
-    public void Dispose() => _db.Dispose();
+    public void Dispose()
+    {
+        lock (_sync) _db.Dispose();
+    }
 
     private const string Schema = """
         CREATE TABLE IF NOT EXISTS LinguisticVariable (
@@ -119,7 +142,7 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
     public long Append(AttemptRecord a)
     {
         long id = 0;
-        InTransaction(() => id = AppendCore(a));
+        lock (_sync) InTransaction(() => id = AppendCore(a));
         return id;
     }
 
@@ -136,9 +159,11 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
 
         if (a.Observations is { } o)
         {
+            object? stage = o.Stage;
+            if (stage is null && o.FailureStageNotApplicable) stage = LoggedObservation.StageNotApplicable;
             foreach (var (code, value) in new (string, object?)[]
             {
-                (Features.Signal, o.SignalQuality), (Features.Drops, o.DropCount), (Features.Stage, o.Stage),
+                (Features.Signal, o.SignalQuality), (Features.Drops, o.DropCount), (Features.Stage, stage),
                 (Features.Ip, o.HasIpConfig), (Features.ProfileChanged, o.ProfileChanged),
             })
                 Exec("INSERT INTO Observation (attemptId, featureCode, value, isKnown) VALUES ($a, $f, $v, $k)",
@@ -160,10 +185,17 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
         return id;
     }
 
-    public IReadOnlyList<LoggedAttempt> Recent(int count)
+    public IReadOnlyList<LoggedAttempt> Recent(int count, int offset = 0, long? throughId = null)
+    {
+        lock (_sync) return ReadRecent(count, offset, throughId ?? long.MaxValue);
+    }
+
+    private IReadOnlyList<LoggedAttempt> ReadRecent(int count, int offset, long throughId)
     {
         var heads = new List<(long Id, DateTimeOffset T, string Ssid, Guid? A, string? Pv, bool Pc, AttemptResult R, string? Fc, string? Fd)>();
-        using (var cmd = Command("SELECT * FROM ConnectionAttempt ORDER BY attemptId DESC LIMIT $n", ("$n", (long)count)))
+        using (var cmd = Command("""
+            SELECT * FROM ConnectionAttempt WHERE attemptId <= $throughId ORDER BY attemptId DESC LIMIT $n OFFSET $offset
+            """, ("$throughId", throughId), ("$n", count), ("$offset", offset)))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
                 heads.Add((r.GetInt64(0), DateTimeOffset.Parse(r.GetString(1), CultureInfo.InvariantCulture), r.GetString(2),
@@ -182,11 +214,14 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
         )).ToList();
     }
 
-    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId) =>
-        ScalarOrNull("""
-            SELECT profileVersion FROM ConnectionAttempt
-            WHERE ssid = $s AND adapterId = $a AND profileVersion IS NOT NULL ORDER BY attemptId DESC LIMIT 1
-            """, ("$s", ssid), ("$a", adapterId.ToString())) as string;
+    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId)
+    {
+        lock (_sync)
+            return ScalarOrNull("""
+                SELECT profileVersion FROM ConnectionAttempt
+                WHERE ssid = $s AND adapterId = $a AND profileVersion IS NOT NULL ORDER BY attemptId DESC LIMIT 1
+                """, ("$s", ssid), ("$a", adapterId.ToString())) as string;
+    }
 
     // ---- служебное ----
 
@@ -194,7 +229,12 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
     {
         _tx = _db.BeginTransaction();
         try { body(); _tx.Commit(); }
-        catch { _tx.Rollback(); throw; }
+        catch
+        {
+            try { _tx.Rollback(); }
+            catch (Exception ex) when (ex is SqliteException or InvalidOperationException) { }
+            throw;
+        }
         finally { _tx.Dispose(); _tx = null; }
     }
 
@@ -202,6 +242,7 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
     {
         var cmd = _db.CreateCommand();
         cmd.CommandText = sql;
+        cmd.CommandTimeout = _timeoutSeconds;
         cmd.Transaction = _tx;
         foreach (var (n, v) in args) cmd.Parameters.AddWithValue(n, v ?? DBNull.Value);
         return cmd;

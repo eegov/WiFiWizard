@@ -10,10 +10,17 @@ public class ProfileXmlTests
     private static string Fixture(string name) => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", name));
     private static ProfileTarget Target(string name) => ProfileTarget.UstuCorp(Sha1) with { ProfileName = name };
 
-    [Fact]
-    public void Generated_profile_equals_sample_from_wifi_test()
+    private static XDocument CachedFixture(string name)
     {
-        var sample = XDocument.Parse(Fixture("USTU_CORP-TTLS-correct.xml"));
+        var doc = XDocument.Parse(Fixture(name));
+        doc.Descendants(XName.Get("cacheUserData", O)).Single().Value = "true";
+        return doc;
+    }
+
+    [Fact]
+    public void Generated_profile_equals_campus_sample_with_cache_enabled()
+    {
+        var sample = CachedFixture("USTU_CORP-TTLS-correct.xml");
         var built = XDocument.Parse(ProfileXmlBuilder.Build(Target("USTU_CORP-TTLS-correct")));
         Assert.True(XNode.DeepEquals(sample.Root, built.Root), built.ToString());
     }
@@ -37,9 +44,9 @@ public class ProfileXmlTests
     [Theory]
     [InlineData("USTU_CORP-TTLS-correct.xml", "USTU_CORP-TTLS-correct")]
     [InlineData("windows-readback-correct.xml", "USTU_CORP-TTLS-correct")]
-    public void Correct_samples_pass_verification(string file, string name)
+    public void Correct_samples_pass_verification_with_cache_enabled(string file, string name)
     {
-        var v = ProfileVerifier.Verify(Fixture(file), Target(name));
+        var v = ProfileVerifier.Verify(CachedFixture(file).ToString(), Target(name));
         Assert.True(v.IsValid, string.Join("\n", v.Mismatches));
     }
 
@@ -51,6 +58,7 @@ public class ProfileXmlTests
         Assert.Equal(["wifi.ulstu.ru"], p.ServerNames);
         Assert.Equal(["73 D0 BD 93 7B 24 62 18 D0 97 D6 93 B2 95 4E E1 FD B1 91 9A"], p.TrustedRootCAHashes);
         Assert.True(p.DisablePrompt);
+        Assert.False(p.CacheUserData);
         Assert.True(p.Phase2Pap);
         Assert.Equal(21, p.EapType);
         Assert.Equal(311, p.EapAuthorId);
@@ -68,7 +76,7 @@ public class ProfileXmlTests
     [Fact]
     public void Wrong_sample_fails_only_on_thumbprint()
     {
-        var v = ProfileVerifier.Verify(Fixture("USTU_CORP-TTLS-wrong.xml"), Target("USTU_CORP-TTLS-wrong"));
+        var v = ProfileVerifier.Verify(CachedFixture("USTU_CORP-TTLS-wrong.xml").ToString(), Target("USTU_CORP-TTLS-wrong"));
         var m = Assert.Single(v.Mismatches);
         Assert.Contains("TrustedRootCAHash", m.Parameter);
         Assert.Equal("72 D0 BD 93 7B 24 62 18 D0 97 D6 93 B2 95 4E E1 FD B1 91 9A", m.Actual);
@@ -77,7 +85,7 @@ public class ProfileXmlTests
     [Fact]
     public void Other_profile_name_is_a_mismatch()
     {
-        var v = ProfileVerifier.Verify(Fixture("USTU_CORP-TTLS-correct.xml"), ProfileTarget.UstuCorp(Sha1));
+        var v = ProfileVerifier.Verify(CachedFixture("USTU_CORP-TTLS-correct.xml").ToString(), ProfileTarget.UstuCorp(Sha1));
         Assert.Equal("Имя профиля", Assert.Single(v.Mismatches).Parameter);
     }
 
@@ -107,7 +115,7 @@ public class ProfileXmlTests
     [MemberData(nameof(Mutations))]
     public void Damaged_profile_is_rejected(string mutation, string expectedParameter)
     {
-        var doc = XDocument.Parse(Fixture("windows-readback-correct.xml"));
+        var doc = CachedFixture("windows-readback-correct.xml");
         XElement One(string ns, string name) => doc.Descendants(XName.Get(name, ns)).Single();
         switch (mutation)
         {
@@ -119,7 +127,7 @@ public class ProfileXmlTests
             case "PEAP instead of TTLS": One(E, "Type").Value = "25"; break;
             case "prompt allowed": One(T, "DisablePrompt").Value = "false"; break;
             case "auto connection": One(W, "connectionMode").Value = "auto"; break;
-            case "cache credentials": One(O, "cacheUserData").Value = "true"; break;
+            case "cache credentials": One(O, "cacheUserData").Value = "false"; break;
             case "other server": One(T, "ServerNames").Value = "wifi.ulstu.ru;evil.example"; break;
             case "MSCHAPv2 instead of PAP":
                 One(T, "PAPAuthentication").ReplaceWith(new XElement(XName.Get("MSCHAPv2Authentication", T)));
@@ -137,8 +145,16 @@ public class ProfileXmlTests
     [Fact]
     public void Missing_autoswitch_is_accepted_as_default_false()
     {
-        var doc = XDocument.Parse(Fixture("windows-readback-correct.xml"));
+        var doc = CachedFixture("windows-readback-correct.xml");
         doc.Descendants(XName.Get("autoSwitch", W)).Remove();
+        Assert.True(ProfileVerifier.Verify(doc.ToString(), Target("USTU_CORP-TTLS-correct")).IsValid);
+    }
+
+    [Fact]
+    public void Missing_cache_setting_is_accepted_as_default_true()
+    {
+        var doc = CachedFixture("windows-readback-correct.xml");
+        doc.Descendants(XName.Get("cacheUserData", O)).Remove();
         Assert.True(ProfileVerifier.Verify(doc.ToString(), Target("USTU_CORP-TTLS-correct")).IsValid);
     }
 

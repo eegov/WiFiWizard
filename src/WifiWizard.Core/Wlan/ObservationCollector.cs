@@ -66,7 +66,7 @@ public sealed class ObservationCollector(IWlanApi wlan, IWlanEventSource events,
         }
 
         var drops = WlanEventInterpreter.CountUnplannedDrops(log, ssid, interfaceId, now, oldest, connected);
-        if (drops is null) notes.Add("Число обрывов неизвестно: нет наблюдений за все 10 минут или соединение не устанавливалось.");
+        if (drops is null) notes.Add("По журналу Windows не удалось определить число незапланированных обрывов за 10 минут.");
 
         var failure = WlanEventInterpreter.LastFailure(log, ssid, interfaceId, failureSince ?? now - WlanEventInterpreter.DropWindow);
         if (failure is { Pending: true }) failure = null;
@@ -77,7 +77,7 @@ public sealed class ObservationCollector(IWlanApi wlan, IWlanEventSource events,
         if (connected)
         {
             hasIp = ip.HasWorkingIpv4(interfaceId);
-            if (hasIp == false)
+            if (hasIp == false && stage != FailureStage.Certificate)
             {
                 stage = FailureStage.IpConfig;
                 failure = new(FailureStage.IpConfig, null, "Связь установлена, рабочий IPv4-адрес не получен.");

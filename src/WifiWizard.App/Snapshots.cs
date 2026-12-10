@@ -23,9 +23,13 @@ public static class Snapshots
         public void Check() { }
         public void Profile() { }
         public void StartConnect() { }
+        public void OpenWifiSettings() { }
         public void CancelConnect() { }
+        public void StartCertificateImport() { }
+        public void OpenCertificateSupport() { }
+        public void ChooseServerCertificate() { }
         public void Diagnose() { }
-        public void Journal(int selected = 0) { }
+        public void Journal(int page = 0, long? throughId = null) { }
         public void Help() { }
         public void Close() { }
     }
@@ -37,6 +41,7 @@ public static class Snapshots
         var engine = new FuzzyInferenceEngine(JsonRuleRepository.Default());
         var target = ProfileTarget.UstuCorp(TrustAnchor.ConfirmedServerThumbprint);
         var day = new DateTimeOffset(2026, 12, 9, 0, 0, 0, TimeZoneInfo.Local.GetUtcOffset(DateTime.Now));
+        var connecting = new ConnectView(true, "E366FC36A1B2C3D4", day.AddHours(15).AddMinutes(31).AddSeconds(24));
 
         var check = new SystemCheckResult(new(Guid.Empty, "Intel(R) Wi-Fi 6E AX211 160MHz", WlanInterfaceState.Disconnected),
         [
@@ -46,7 +51,7 @@ public static class Snapshots
             new(CheckState.Warning, "Профиль USTU_CORP", "будет обновлён"),
             new(CheckState.Ok, "Сертификат wifi.ulstu.ru", "закреплён, цепочка до УЦ УлГТУ"),
             new(CheckState.Ok, "УЦ на сайте УлГТУ", "совпадает со встроенным"),
-        ], [], null, null);
+        ], [], null, null, Target: target);
 
         var profile = new ProfileStatus(ProfileState.Different, new([
             new("Имя сервера (ServerNames)", target.ServerName, null),
@@ -59,9 +64,18 @@ public static class Snapshots
         var needObs = new ObservationSet(null, null, FailureStage.EapUnspecified, null);
         var need = new WizardOutcome(WizardOutcomeKind.NeedMoreData, eap, needObs, engine.Rank(needObs),
             ["Сеть USTU_CORP не видна: качество сигнала неизвестно."]);
-        var noRec = new WizardOutcome(WizardOutcomeKind.NoRecommendation, null, new ObservationSet(78, 0, null, true), new(DiagnosisOutcome.NoRecommendation, [], [], []));
+        var steady = new ObservationSet(31, 0, null, true) { FailureStageNotApplicable = true };
+        var noRec = new WizardOutcome(WizardOutcomeKind.NoRecommendation, null, steady, engine.Rank(steady));
         var cert = new WizardOutcome(WizardOutcomeKind.CertificateRejected,
-            new(FailureStage.Certificate, "0x80090325", "Отказ проверки сертификата сервера (0x80090325)."), new ObservationSet(Stage: FailureStage.Certificate));
+            new(FailureStage.Certificate, "0x80090325", "Отказ проверки сертификата сервера (0x80090325)."),
+            new ObservationSet(Stage: FailureStage.Certificate), Target: target);
+        var importedCert = new CertificateCheck(target.ServerThumbprint, day.DateTime.AddYears(1), []);
+        var importOk = new CertificateImportResult(CertificateImportStatus.ProfileUpdated,
+            "Мастер перечитал профиль USTU_CORP и подтвердил новый отпечаток.", importedCert);
+        var importPending = new CertificateImportResult(CertificateImportStatus.ProfilePending,
+            "Связь с USTU_CORP активна. Профиль обновится при следующем подключении через мастер.", importedCert);
+        var importRejected = new CertificateImportResult(CertificateImportStatus.Rejected,
+            "Сертификат не прошёл проверку.", Notes: ["В сертификате нет точного имени wifi.ulstu.ru."]);
 
         LoggedObservation O(string f, string? v) => new(f, v, v is not null);
         var journal = new List<LoggedAttempt>
@@ -80,14 +94,21 @@ public static class Snapshots
         var screens = new (string Name, WizardScreen Screen)[]
         {
             ("Main", Screens.Welcome(nav)),
+            ("CertificateImport", Screens.CertificateImport(nav)),
+            ("CertificateImporting", Screens.ImportingCertificate(animate: false)),
+            ("CertificateImported", Screens.CertificateImportOutcome(importOk, nav)),
+            ("CertificateImportPending", Screens.CertificateImportOutcome(importPending, nav)),
+            ("CertificateImportRejected", Screens.CertificateImportOutcome(importRejected, nav)),
             ("Check", Screens.Check(check, nav)),
             ("Profile", Screens.Profile(profile, target, nav)),
-            ("Connect", Screens.Connecting(new(true, "E366FC36A1B2C3D4", day.AddHours(15).AddMinutes(31).AddSeconds(24)), nav, animate: false)),
-            ("CertFail", Screens.Outcome(cert, false, target, engine.Rules, nav)),
-            ("NeedData", Screens.Outcome(need, false, target, engine.Rules, nav)),
-            ("NoRec", Screens.Outcome(noRec, false, target, engine.Rules, nav)),
-            ("Journal", Screens.Journal(journal, 2, null, nav)),
-            ("Diagnosis", Screens.Outcome(ranked, false, target, engine.Rules, nav)),
+            ("Connect", Screens.Connecting(connecting, nav, animate: false)),
+            ("ConnectIp", Screens.Connecting(connecting with { SignedIn = true }, nav, animate: false)),
+            ("CertFail", Screens.Outcome(cert, false, engine.Rules, nav)),
+            ("NeedData", Screens.Outcome(need, false, engine.Rules, nav)),
+            ("NoRec", Screens.Outcome(noRec, true, engine.Rules, nav)),
+            ("AlreadyConnected", Screens.AlreadyConnected(new(31, true), nav)),
+            ("Journal", Screens.Journal(journal, 2, @"C:\Users\Example\AppData\Local\WifiWizard\journal.db", nav, 1, true)),
+            ("Diagnosis", Screens.Outcome(ranked, false, engine.Rules, nav)),
             ("Help", Screens.Help(nav)),
         };
 

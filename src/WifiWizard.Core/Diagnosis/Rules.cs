@@ -17,7 +17,11 @@ public sealed class FuzzyPremise(string feature, Term term) : Premise(feature)
 public sealed class CrispPremise(string feature, object expected) : Premise(feature)
 {
     public object Expected { get; } = expected;
-    public override double? Truth(ObservationSet o) => o.Get(Feature) is { } v ? (v.Equals(Expected) ? 1 : 0) : null;
+    public override double? Truth(ObservationSet o)
+    {
+        if (o.Get(Feature) is { } v) return v.Equals(Expected) ? 1 : 0;
+        return Feature == Features.Stage && o.FailureStageNotApplicable ? 0 : null;
+    }
 }
 
 public sealed class Rule(int number, DiagnosticCheck conclusion, bool hasExplicitStage, IReadOnlyList<Premise> premises)

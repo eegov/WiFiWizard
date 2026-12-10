@@ -59,7 +59,7 @@ public static class WlanEventInterpreter
 
     /// <summary>
     /// Число незапланированных обрывов за окно [now − 10 мин, now] или null, если наблюдения
-    /// не покрывают всё окно или за окно не было ни одного установленного соединения.
+    /// не покрывают всё окно, соединение не наблюдалось или причину разрыва нельзя классифицировать.
     /// </summary>
     public static int? CountUnplannedDrops(IReadOnlyList<WlanEvent> events, string ssid, Guid interfaceId,
         DateTimeOffset now, DateTimeOffset? oldestEvent, bool connectedNow)
@@ -76,7 +76,7 @@ public static class WlanEventInterpreter
         var establishedInWindow = connectedNow
             || inWindow.Any(e => e.Id == Connected)
             || lastBefore?.Id == Connected && inWindow.Any(e => e.Id == Disconnected);
-        if (!establishedInWindow) return null;
+        if (!establishedInWindow || inWindow.Any(e => e.Id == Disconnected && e.ReasonCode is null)) return null;
 
         return inWindow.Count(e => e.Id == Disconnected && e.ReasonCode is { } r && !PlannedDisconnectReasons.Contains(r));
     }
