@@ -18,10 +18,14 @@ public static class ProfileXmlBuilder
 {
     public const int EapTypeTtls = 21;
     public const int EapAuthorMicrosoft = 311;
+    public const string AnonymousIdentity = "anonymous";
 
     public static XDocument BuildDocument(ProfileTarget t)
     {
         XNamespace w = Ns.Wlan, o = Ns.OneX, h = Ns.EapHost, e = Ns.EapCommon, s = Ns.Ttls;
+        var phase1 = new XElement(s + "Phase1Identity",
+            new XElement(s + "IdentityPrivacy", "true"),
+            new XElement(s + "AnonymousIdentity", AnonymousIdentity));
         return new XDocument(new XDeclaration("1.0", "UTF-8", null),
             new XElement(w + "WLANProfile",
                 new XElement(w + "name", t.ProfileName),
@@ -57,7 +61,7 @@ public static class ProfileXmlBuilder
                                                 new XElement(s + "TrustedRootCAHash", Thumbprint.ToProfileFormat(t.ServerThumbprint)),
                                                 new XElement(s + "DisablePrompt", "true")),
                                             new XElement(s + "Phase2Authentication", new XElement(s + "PAPAuthentication")),
-                                            new XElement(s + "Phase1Identity", new XElement(s + "IdentityPrivacy", "false")))))))))));
+                                            phase1)))))))));
     }
 
     /// <summary>XML профиля в виде строки для WlanSetProfile.</summary>
@@ -65,6 +69,34 @@ public static class ProfileXmlBuilder
     {
         var doc = BuildDocument(t);
         return doc.Declaration + Environment.NewLine + doc.Root!.ToString();
+    }
+}
+
+/// <summary>Точечная правка установленного профиля: меняется только connectionMode, остальное сохраняется.</summary>
+public static class ProfileXmlEditor
+{
+    public static string WithConnectionMode(string xml, bool automatic)
+    {
+        XDocument doc;
+        try { doc = XDocument.Parse(xml); }
+        catch (XmlException ex) { throw new InvalidDataException("XML профиля повреждён: " + ex.Message, ex); }
+        var root = doc.Root;
+        if (root is null || root.Name != Ns.Wlan + "WLANProfile")
+            throw new InvalidDataException("Это не профиль WLAN: корневой элемент должен быть WLANProfile.");
+
+        XNamespace w = Ns.Wlan;
+        var value = automatic ? "auto" : "manual";
+        if (root.Element(w + "connectionMode") is { } mode) mode.Value = value;
+        else
+        {
+            // По схеме WLANProfile элемент идёт сразу после connectionType.
+            var anchor = root.Element(w + "connectionType") ?? root.Element(w + "SSIDConfig")
+                ?? throw new InvalidDataException("В профиле нет SSIDConfig.");
+            anchor.AddAfterSelf(new XElement(w + "connectionMode", value));
+        }
+        return doc.Declaration is { } declaration
+            ? declaration + Environment.NewLine + root.ToString()
+            : root.ToString();
     }
 }
 
@@ -89,7 +121,8 @@ public sealed record ProfileSnapshot(
     IReadOnlyList<string> TrustedRootCAHashes,
     bool? DisablePrompt,
     bool Phase2Pap,
-    bool? IdentityPrivacy);
+    bool? IdentityPrivacy,
+    bool HasExpectedAnonymousIdentity);
 
 /// <summary>Обратное чтение профиля (из образца, из сгенерированного XML или из WlanGetProfile).</summary>
 public static class ProfileXmlReader
@@ -112,11 +145,15 @@ public static class ProfileXmlReader
         var method = host?.Element(h + "EapMethod");
         var ttls = host?.Element(h + "Config")?.Element(s + "EapTtls");
         var validation = ttls?.Element(s + "ServerValidation");
+        var phase = ttls?.Element(s + "Phase1Identity");
         var ssid = root.Element(w + "SSIDConfig")?.Element(w + "SSID");
 
         return new ProfileSnapshot(
             ProfileName: Text(root.Element(w + "name")),
-            Ssid: Text(ssid?.Element(w + "name")) ?? HexToAscii(Text(ssid?.Element(w + "hex"))),
+            // Windows игнорирует name при наличии hex. Пробелы в имени сети значимы.
+            Ssid: ssid?.Element(w + "hex") is { } hex
+                ? DecodeSsid(Text(hex))
+                : ssid?.Element(w + "name")?.Value,
             ConnectionType: Text(root.Element(w + "connectionType")),
             ConnectionMode: Text(root.Element(w + "connectionMode")),
             AutoSwitch: Bool(root.Element(w + "autoSwitch")),
@@ -138,14 +175,19 @@ public static class ProfileXmlReader
             TrustedRootCAHashes: (validation?.Elements(s + "TrustedRootCAHash") ?? []).Select(x => x.Value.Trim()).ToList(),
             DisablePrompt: Bool(validation?.Element(s + "DisablePrompt")),
             Phase2Pap: ttls?.Element(s + "Phase2Authentication")?.Element(s + "PAPAuthentication") is not null,
-            IdentityPrivacy: Bool(ttls?.Element(s + "Phase1Identity")?.Element(s + "IdentityPrivacy")));
+            IdentityPrivacy: Bool(phase?.Element(s + "IdentityPrivacy")),
+            // Чужое внешнее имя может содержать логин. Не переносим его в снимок и журнал.
+            HasExpectedAnonymousIdentity: ttls?.Elements(s + "Phase1Identity").Count() == 1
+                && phase?.Elements(s + "IdentityPrivacy").Count() == 1
+                && phase.Elements(s + "AnonymousIdentity").Select(x => x.Value)
+                    .SequenceEqual([ProfileXmlBuilder.AnonymousIdentity], StringComparer.Ordinal));
     }
 
     private static string? Text(XElement? x) => x is null ? null : x.Value.Trim();
     private static bool? Bool(XElement? x) => bool.TryParse(Text(x), out var b) ? b : null;
     private static int? Int(XElement? x) => int.TryParse(Text(x), out var i) ? i : null;
 
-    private static string? HexToAscii(string? hex)
+    private static string? DecodeSsid(string? hex)
     {
         if (hex is null || hex.Length % 2 != 0) return null;
         try { return System.Text.Encoding.UTF8.GetString(Convert.FromHexString(hex)); }

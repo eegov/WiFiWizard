@@ -86,18 +86,111 @@ public sealed class SqliteAttemptLogTests : IDisposable
     public void Last_verified_profile_version_skips_attempts_without_verification()
     {
         using var log = new SqliteAttemptLog(_path, Rules);
-        log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, "AAAA", false, AttemptResult.ProfileApplied, null));
-        log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, null, true, AttemptResult.ProfileRejected, null));
+        log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, "AAAA", false, AttemptResult.ProfileApplied, null,
+            ProfileName: "USTU_CORP"));
+        log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, null, true, AttemptResult.ProfileRejected, null,
+            ProfileName: "USTU_CORP"));
         log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, null, false,
-            AttemptResult.ProfileWrittenButRejected, null, "Профиль записан, но не прошёл сверку."));
-        log.Append(new AttemptRecord(DateTimeOffset.Now, "OTHER", Adapter, "CCCC", false, AttemptResult.Connected, null));
+            AttemptResult.ProfileWrittenButRejected, null, "Профиль записан, но не прошёл сверку.", ProfileName: "USTU_CORP"));
+        log.Append(new AttemptRecord(DateTimeOffset.Now, "OTHER", Adapter, "CCCC", false, AttemptResult.Connected, null, ProfileName: "USTU_CORP"));
 
         var attempts = log.Recent(4);
         Assert.Equal(AttemptResult.ProfileWrittenButRejected, attempts[1].Result);
         Assert.Null(attempts[1].ProfileVersion);
+        Assert.Equal("USTU_CORP", attempts[1].ProfileName);
         Assert.Equal(AttemptResult.ProfileRejected, attempts[2].Result);
-        Assert.Equal("AAAA", log.LastVerifiedProfileVersion("USTU_CORP", Adapter));
-        Assert.Null(log.LastVerifiedProfileVersion("USTU_CORP", Guid.NewGuid()));
+        Assert.Equal("AAAA", log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP"));
+        Assert.Null(log.LastVerifiedProfileVersion("USTU_CORP", Guid.NewGuid(), "USTU_CORP"));
+    }
+
+    [Fact]
+    public void Reference_is_the_last_verified_version_of_that_profile_name()
+    {
+        using var log = new SqliteAttemptLog(_path, Rules);
+        void Add(string? version, string? name, Guid? adapter = null) =>
+            log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", adapter ?? Adapter, version, false, AttemptResult.Connected, null,
+                ProfileName: name));
+
+        // Общий проверен как X, затем как Y; 25 подключений через личный не вытесняют эталон общего.
+        Add("X", "USTU_CORP-Auto");
+        Add("Y", "USTU_CORP-Auto");
+        for (var i = 0; i < 25; i++) Add("P", "USTU_CORP");
+        Add("Z", "USTU_CORP-Auto", Guid.NewGuid());
+        Add("NONAME", null);
+        Add(null, "USTU_CORP-Auto");
+        Assert.Equal("Y", log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP-Auto"));
+        Assert.Equal("P", log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP"));
+        Assert.Null(log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP-Other"));
+
+        // Новая сверка X после Y снова делает X эталоном: важна последняя, а не любая прежняя.
+        Add("X", "USTU_CORP-Auto");
+        Assert.Equal("X", log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP-Auto"));
+    }
+
+    [Fact]
+    public async Task Journal_before_v020_is_migrated_and_its_records_give_no_reference()
+    {
+        using (var old = new SqliteConnection($"Data Source={_path};Pooling=False"))
+        {
+            old.Open();
+            using var cmd = old.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE ConnectionAttempt (
+                    attemptId INTEGER PRIMARY KEY, startedAt TEXT NOT NULL, ssid TEXT NOT NULL, adapterId TEXT,
+                    profileVersion TEXT, profileChanged INTEGER NOT NULL, result TEXT NOT NULL,
+                    failureCode TEXT, failureDescription TEXT);
+                INSERT INTO ConnectionAttempt (startedAt, ssid, adapterId, profileVersion, profileChanged, result)
+                VALUES ('2000-01-01T14:07:26.0000000+00:00', 'USTU_CORP', 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'FEDCBA9876543210', 0, 'Unstable');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using (var log = new SqliteAttemptLog(_path, Rules))
+        {
+            Assert.Null(log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP"));
+            var legacy = Assert.Single(log.Recent(5));
+            Assert.Equal("FEDCBA9876543210", legacy.ProfileVersion);
+            Assert.Null(legacy.ProfileName);
+            Assert.Null(legacy.ProfileComparison);
+
+            log.Append(new AttemptRecord(DateTimeOffset.Now, "USTU_CORP", Adapter, null, false, AttemptResult.Unstable, null,
+                Observations: new ObservationSet(83, 0, null, true) { ProfileComparison = ProfileComparison.NoReference },
+                ProfileName: "USTU_CORP-Auto"));
+        }
+
+        // Два одновременных запуска на старой базе: миграция в BEGIN IMMEDIATE, второй видит новые колонки.
+        var paths = Enumerable.Range(0, 4).Select(_ => Path.Combine(Path.GetTempPath(), $"wifiwizard-race-{Guid.NewGuid():N}.db")).ToList();
+        try
+        {
+            foreach (var p in paths)
+            {
+                File.Copy(_path, p);
+                using (var drop = new SqliteConnection($"Data Source={p};Pooling=False"))
+                {
+                    drop.Open();
+                    using var cmd = drop.CreateCommand();
+                    cmd.CommandText = "ALTER TABLE ConnectionAttempt DROP COLUMN profileName; ALTER TABLE ConnectionAttempt DROP COLUMN profileCheck;";
+                    cmd.ExecuteNonQuery();
+                }
+                using var start = new Barrier(2);
+                var opens = Enumerable.Range(0, 2).Select(_ => Task.Run(() =>
+                {
+                    start.SignalAndWait();
+                    using var l = new SqliteAttemptLog(p, Rules, timeoutSeconds: 10);
+                })).ToArray();
+                await Task.WhenAll(opens);
+            }
+        }
+        finally { foreach (var p in paths) File.Delete(p); }
+
+        // Повторное открытие не меняет схему второй раз, итог сверки читается обратно.
+        using var reopened = new SqliteAttemptLog(_path, Rules);
+        var latest = reopened.Recent(1)[0];
+        Assert.Equal("USTU_CORP-Auto", latest.ProfileName);
+        Assert.Equal(ProfileComparison.NoReference, latest.ProfileComparison);
+        var changed = Assert.Single(latest.Observations, o => o.FeatureCode == Features.ProfileChanged);
+        Assert.False(changed.IsKnown);
+        Assert.Null(changed.Value);
     }
 
     [Fact]
@@ -161,7 +254,7 @@ public sealed class SqliteAttemptLogTests : IDisposable
             Assert.True(openSw.Elapsed < TimeSpan.FromSeconds(5), $"Тайм-аут открытия слишком долгий: {openSw.Elapsed}");
 
             var verSw = Stopwatch.StartNew();
-            var verEx = Assert.Throws<SqliteException>(() => log.LastVerifiedProfileVersion("USTU_CORP", Adapter));
+            var verEx = Assert.Throws<SqliteException>(() => log.LastVerifiedProfileVersion("USTU_CORP", Adapter, "USTU_CORP"));
             verSw.Stop();
             Assert.Equal(5, verEx.SqliteErrorCode);
             Assert.True(verSw.Elapsed < TimeSpan.FromSeconds(5), $"Тайм-аут чтения версии слишком долгий: {verSw.Elapsed}");
@@ -231,7 +324,7 @@ public sealed class SqliteAttemptLogTests : IDisposable
 
     private sealed class StubLockedWlan : IWlanApi
     {
-        private string? _profile;
+        private InstalledProfile? _profile;
         public WlanConnectionInfo? Connected { get; set; }
         public int SetProfileCalls { get; private set; }
         public int ConnectCalls { get; private set; }
@@ -245,12 +338,12 @@ public sealed class SqliteAttemptLogTests : IDisposable
         public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId) =>
             [new("USTU_CORP", 74, null, false)];
 
-        public string? GetProfileXml(Guid interfaceId, string profileName) => _profile;
+        public InstalledProfile? GetProfile(Guid interfaceId, string profileName) => _profile;
 
-        public void SetProfile(Guid interfaceId, string profileXml)
+        public void SetProfile(Guid interfaceId, string profileXml, ProfileScope scope, bool overwrite)
         {
             SetProfileCalls++;
-            _profile = profileXml;
+            _profile = new(profileXml, scope);
         }
 
         public void Connect(Guid interfaceId, string profileName)
@@ -281,6 +374,29 @@ public sealed class SqliteAttemptLogTests : IDisposable
     {
         public Task<byte[]> FetchAsync(CancellationToken ct) => Task.FromException<byte[]>(new HttpRequestException("offline"));
     }
+}
+
+public class ProfileFlagTests
+{
+    // wlanapi.h: WLAN_PROFILE_GROUP_POLICY 0x1, WLAN_PROFILE_USER 0x2.
+    [Theory]
+    [InlineData(0u, ProfileScope.AllUsers)]
+    [InlineData(2u, ProfileScope.CurrentUser)]
+    [InlineData(1u, ProfileScope.GroupPolicy)]
+    [InlineData(3u, ProfileScope.GroupPolicy)]
+    [InlineData(4u, ProfileScope.AllUsers)] // WLAN_PROFILE_GET_PLAINTEXT_KEY не меняет область
+    public void Get_profile_flags_map_to_scope(uint flags, ProfileScope expected) =>
+        Assert.Equal(expected, WlanApi.ScopeFromFlags(flags));
+
+    [Theory]
+    [InlineData(ProfileScope.CurrentUser)]
+    [InlineData(ProfileScope.AllUsers)]
+    public void Set_profile_flags_round_trip(ProfileScope scope) =>
+        Assert.Equal(scope, WlanApi.ScopeFromFlags(WlanApi.FlagsForScope(scope)));
+
+    [Fact]
+    public void Group_policy_profile_is_never_written() =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => WlanApi.FlagsForScope(ProfileScope.GroupPolicy));
 }
 
 public class EventValueTests

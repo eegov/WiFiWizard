@@ -2,17 +2,29 @@ using System.Globalization;
 
 namespace WifiWizard.Core.Profile;
 
+public enum ProfileScope { CurrentUser, AllUsers, GroupPolicy }
+
 /// <summary>Целевые значения профиля (ТЗ табл. 1 и п. 4.2).</summary>
 public sealed record ProfileTarget(string ProfileName, string Ssid, string ServerName, string ServerThumbprint)
 {
     public const string UstuSsid = "USTU_CORP";
     public const string UstuServerName = "wifi.ulstu.ru";
 
+    public const string AutoProfileName = "USTU_CORP-Auto";
     public bool AutoConnect { get; init; }
+    // Флаг области задаёт WLAN API. Общий профиль остаётся общим и на этапе ручной сверки.
+    public ProfileScope Scope { get; init; } = ProfileScope.CurrentUser;
+
+    public ProfileTarget ForMode(bool automatic) => this with
+    {
+        ProfileName = automatic ? AutoProfileName : UstuSsid,
+        AutoConnect = automatic,
+        Scope = automatic ? ProfileScope.AllUsers : ProfileScope.CurrentUser,
+    };
 
     internal string ConnectionMode => AutoConnect ? "auto" : "manual";
 
-    /// <summary>Профиль мастера: имя совпадает с SSID, чтобы повторный запуск обновлял тот же профиль.</summary>
+    /// <summary>Исходный личный профиль для ручного подключения.</summary>
     public static ProfileTarget UstuCorp(string serverThumbprint) =>
         new(UstuSsid, UstuSsid, UstuServerName, Thumbprint.Normalize(serverThumbprint));
 }

@@ -14,11 +14,40 @@ public class ProfileXmlTests
     {
         var doc = XDocument.Parse(Fixture(name));
         doc.Descendants(XName.Get("cacheUserData", O)).Single().Value = "true";
+        // Сохраняем исходные снимки 8 декабря неизменными.
+        var privacy = doc.Descendants(XName.Get("IdentityPrivacy", T)).Single();
+        privacy.Value = "true";
+        privacy.AddAfterSelf(new XElement(XName.Get("AnonymousIdentity", T), "anonymous"));
         return doc;
     }
 
+    [Theory]
+    [InlineData(true, "auto")]
+    [InlineData(false, "manual")]
+    public void Connection_mode_editor_changes_only_the_mode(bool automatic, string expected)
+    {
+        var source = ProfileXmlBuilder.Build(Target("USTU_CORP") with { AutoConnect = !automatic });
+        var edited = ProfileXmlEditor.WithConnectionMode(source, automatic);
+        Assert.Equal(expected, ProfileXmlReader.Parse(edited).ConnectionMode);
+        var back = ProfileXmlEditor.WithConnectionMode(edited, !automatic);
+        Assert.True(XNode.DeepEquals(XDocument.Parse(source).Root, XDocument.Parse(back).Root));
+    }
+
     [Fact]
-    public void Generated_profile_equals_campus_sample_with_cache_enabled()
+    public void Connection_mode_editor_inserts_missing_mode_after_connection_type()
+    {
+        var doc = ProfileXmlBuilder.BuildDocument(Target("USTU_CORP"));
+        doc.Descendants().Single(e => e.Name.LocalName == "connectionMode").Remove();
+        var edited = XDocument.Parse(ProfileXmlEditor.WithConnectionMode(doc.ToString(), automatic: false));
+        var type = edited.Descendants().Single(e => e.Name.LocalName == "connectionType");
+        var next = (XElement)type.NextNode!;
+        Assert.Equal("connectionMode", next.Name.LocalName);
+        Assert.Equal("manual", next.Value);
+        Assert.Equal(type.Name.Namespace, next.Name.Namespace);
+    }
+
+    [Fact]
+    public void Generated_profile_matches_campus_sample_with_cache_and_privacy()
     {
         var sample = CachedFixture("USTU_CORP-TTLS-correct.xml");
         var built = XDocument.Parse(ProfileXmlBuilder.Build(Target("USTU_CORP-TTLS-correct")));
@@ -31,6 +60,37 @@ public class ProfileXmlTests
         var p = ProfileXmlReader.Parse(ProfileXmlBuilder.Build(ProfileTarget.UstuCorp(Sha1)));
         Assert.Equal("USTU_CORP", p.ProfileName);
         Assert.Equal("USTU_CORP", p.Ssid);
+        Assert.True(p.IdentityPrivacy);
+        Assert.True(p.HasExpectedAnonymousIdentity);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("anonymous ")]
+    [InlineData("other-identity")]
+    public void Missing_or_wrong_outer_identity_is_rejected_without_logging_it(string? value)
+    {
+        var target = ProfileTarget.UstuCorp(Sha1);
+        var doc = ProfileXmlBuilder.BuildDocument(target);
+        doc.Descendants(XName.Get("Phase1Identity", T)).Single()
+            .SetElementValue(XName.Get("AnonymousIdentity", T), value);
+        var p = ProfileXmlReader.Parse(doc.ToString());
+        var mismatch = Assert.Single(ProfileVerifier.Verify(p, target).Mismatches);
+        Assert.Contains("AnonymousIdentity", mismatch.Parameter);
+        Assert.DoesNotContain("other-identity", mismatch.ToString());
+        Assert.DoesNotContain("other-identity", p.ToString());
+    }
+
+    [Fact]
+    public void Former_profile_requires_a_privacy_update()
+    {
+        var doc = CachedFixture("windows-readback-correct.xml");
+        doc.Descendants(XName.Get("IdentityPrivacy", T)).Single().Value = "false";
+        doc.Descendants(XName.Get("AnonymousIdentity", T)).Remove();
+        var result = ProfileVerifier.Verify(doc.ToString(), Target("USTU_CORP-TTLS-correct"));
+        Assert.False(result.IsValid);
+        Assert.Equal(2, result.Mismatches.Count);
     }
 
     [Theory]
@@ -83,6 +143,23 @@ public class ProfileXmlTests
     {
         var v = ProfileVerifier.Verify(CachedFixture(file).ToString(), Target(name));
         Assert.True(v.IsValid, string.Join("\n", v.Mismatches));
+    }
+
+    [Theory]
+    [InlineData("41", "USTU_CORP", "A")]
+    [InlineData("ZZ", "USTU_CORP", null)]
+    [InlineData(null, "USTU_CORP ", "USTU_CORP ")]
+    [InlineData("555354555F434F5250", "Other", "USTU_CORP")]
+    public void Ssid_uses_windows_byte_precedence(string? hex, string name, string? expected)
+    {
+        var doc = CachedFixture("windows-readback-correct.xml");
+        var ssid = doc.Descendants(XName.Get("SSID", W)).Single();
+        ssid.SetElementValue(XName.Get("hex", W), hex);
+        ssid.SetElementValue(XName.Get("name", W), name);
+        var profile = ProfileXmlReader.Parse(doc.ToString());
+        Assert.Equal(expected, profile.Ssid);
+        Assert.Equal(expected == "USTU_CORP",
+            ProfileVerifier.Verify(profile, Target("USTU_CORP-TTLS-correct")).IsValid);
     }
 
     [Fact]
@@ -169,7 +246,7 @@ public class ProfileXmlTests
                 break;
             case "WPA2PSK": One(W, "authentication").Value = "WPA2PSK"; break;
             case "machine auth": One(O, "authMode").Value = "machine"; break;
-            case "identity privacy": One(T, "IdentityPrivacy").Value = "true"; break;
+            case "identity privacy": One(T, "IdentityPrivacy").Value = "false"; break;
         }
 
         var v = ProfileVerifier.Verify(doc.ToString(), Target("USTU_CORP-TTLS-correct"));

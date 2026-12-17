@@ -47,7 +47,7 @@ public static class Screens
     {
         var option = new CheckBox
         {
-            Content = "Подключаться автоматически",
+            Content = "Автоподключение для всех пользователей компьютера",
             IsChecked = autoConnect ?? false,
             IsEnabled = autoConnect.HasValue,
             MinHeight = 24,
@@ -60,10 +60,10 @@ public static class Screens
         return new(
             Stack(12,
                 Instr("Подключение к сети УлГТУ USTU_CORP"),
-                P("Мастер проверит адаптер и сертификат сервера, при необходимости создаст профиль EAP-TTLS/PAP и запустит подключение."),
+                P("Мастер проверит адаптер и сертификат сервера, затем настроит EAP-TTLS/PAP."),
                 Stack(2,
                     BigCommand(Icons.Network(), "Подключиться",
-                        "При первом входе Windows запросит логин и пароль УлГТУ и сохранит их для повторных подключений.",
+                        "Каждый вводит свои данные УлГТУ в окне Windows. Мастер пароль не получает.",
                         nav.Check, hot: true),
                     option,
                     modeMessage is null ? null : Note(modeWarning ? OrbKind.Warn : OrbKind.Info, modeMessage),
@@ -118,31 +118,34 @@ public static class Screens
 
     public static WizardScreen Profile(ProfileStatus p, ProfileTarget target, INavigator nav)
     {
+        var scope = target.AutoConnect
+            ? Note(OrbKind.Warn, "Настройки автоподключения действуют для всех пользователей компьютера. Каждый входит в сеть со своими данными через Windows.")
+            : Note(OrbKind.Info, "Мастер запишет и проверит ваш личный профиль для ручного подключения.");
         FrameworkElement body;
         if (p.State == ProfileState.Absent || p.Verification is null)
         {
             body = Stack(12,
-                Instr("Профиль USTU_CORP будет создан"),
-                P("В Windows нет профиля USTU_CORP. Мастер создаст его с такими параметрами:", Grey),
+                Instr($"Создание профиля {target.ProfileName}"),
+                P($"Параметры подключения к сети {target.Ssid}", Grey),
                 Table(["Параметр", "Будет"], [
                     ["Метод", "EAP-TTLS / PAP"],
                     ["Имя сервера", target.ServerName],
                     ["Отпечаток сервера", Short(Thumbprint.ToProfileFormat(target.ServerThumbprint))],
                     ["Режим подключения", target.AutoConnect ? "автоматически" : "вручную"],
-                    ["Запрос подтверждения", "запрещён"],
-                    ["Данные для входа", "сохраняет Windows"]], widths: [190, 0]),
-                Note(OrbKind.Info, "Профиль запишется для текущего пользователя, затем мастер перечитает его и сверит."));
+                    ["Недоверенный сертификат", "Windows прервёт вход"],
+                    ["Кэширование данных входа", "разрешено в Windows"]], widths: [190, 0]),
+                scope);
         }
         else
         {
             var m = p.Verification.Mismatches;
             body = Stack(12,
-                Instr("Профиль USTU_CORP нужно обновить"),
-                P($"Установленный профиль отличается от правильного: {Plural(m.Count, "параметр", "параметра", "параметров")}.", Grey),
+                Instr($"Обновление профиля {target.ProfileName}"),
+                P($"Мастер изменит {Plural(m.Count, "параметр", "параметра", "параметров")} для сети {target.Ssid}.", Grey),
                 Table(["Параметр", "Сейчас", "Будет"],
                     m.Select(x => new[] { x.Parameter.Split(" (")[0], "!" + Value(x.Actual), Value(x.Expected) }).ToList(),
                     widths: [230, 0, 0], maxHeight: 190),
-                Note(OrbKind.Info, "Профиль запишется для текущего пользователя, затем мастер перечитает его и сверит."));
+                scope);
         }
         return new(body, [new("Записать и подключиться", nav.StartConnect, true), new("Отмена", nav.Main)], nav.Check, 1);
     }
@@ -170,16 +173,18 @@ public static class Screens
     public static WizardScreen CertificateImport(INavigator nav) => new(
         Stack(12,
             Instr("Импорт сертификата сервера"),
-            P("Если файла нет, запросите у отдела телекоммуникаций УлГТУ (ctc@ulstu.ru) публичный сертификат сервера EAP-TTLS для USTU_CORP (wifi.ulstu.ru) в формате .cer."),
+            P("Выберите сертификат сервера EAP-TTLS wifi.ulstu.ru в формате .cer. Его можно запросить в отделе телекоммуникаций УлГТУ (ctc@ulstu.ru)."),
             HelpLink("Контакты отдела телекоммуникаций УлГТУ", nav.OpenCertificateSupport),
-            P("В разделе сертификатов на сайте УлГТУ опубликован корневой сертификат УЦ. Для импорта нужен сертификат сервера."),
-            P("Мастер проверит имя сервера, срок действия и цепочку до встроенного УЦ. Если проверка пройдёт, он сохранит файл и обновит профиль USTU_CORP сейчас или при следующем подключении.")),
+            P("На сайте УлГТУ опубликован корневой сертификат. Для импорта он не подходит."),
+            P("Мастер проверит имя сервера, срок действия и цепочку до встроенного УЦ. Сертификат, выпущенный раньше действующего, мастер не примет. После проверки он сохранит файл и применит отпечаток сейчас или при следующем подключении."),
+            Note(OrbKind.Info, $"Мастер обновит уже созданные профили {ProfileTarget.UstuSsid} и {ProfileTarget.AutoProfileName} и сохранит их режим. "
+                + $"Общий профиль {ProfileTarget.AutoProfileName} действует для всех пользователей компьютера.")),
         [new("Выбрать файл…", nav.ChooseServerCertificate, true), new("Отмена", nav.Main)], nav.Main, -1);
 
     public static WizardScreen ImportingCertificate(bool animate = true) => new(
         Stack(12,
             Instr("Импорт сертификата сервера"),
-            P("Проверяю сертификат и профиль USTU_CORP…"),
+            P("Проверяю сертификат и профиль сети USTU_CORP…"),
             Marquee(animate)),
         [], null, -1);
 
@@ -189,7 +194,8 @@ public static class Screens
         {
             CertificateImportStatus.ProfileUpdated => (OrbKind.Ok, "Импорт завершён"),
             CertificateImportStatus.ProfileCurrent => (OrbKind.Ok, "Импорт завершён"),
-            CertificateImportStatus.ProfilePending => (OrbKind.Warn, "Профиль Windows требует проверки"),
+            CertificateImportStatus.NoProfile => (OrbKind.Ok, "Импорт завершён"),
+            CertificateImportStatus.ProfilePending => (OrbKind.Warn, "Обновлены не все профили Windows"),
             _ => (OrbKind.Bad, "Сертификат не импортирован"),
         };
         var body = Stack(12, [
@@ -201,6 +207,7 @@ public static class Screens
             var details = Stack(10,
                 Items([
                     new(OrbKind.Ok, "Сервер", ProfileTarget.UstuServerName),
+                    .. (cert.NotBefore is { } issued ? [new Row(OrbKind.Ok, "Выпущен", issued.ToString("dd.MM.yyyy", Ru))] : Array.Empty<Row>()),
                     new(OrbKind.Ok, "Действителен до", cert.NotAfter.ToString("dd.MM.yyyy", Ru)),
                 ]),
                 Subhead("Отпечаток SHA-1"),
@@ -229,7 +236,7 @@ public static class Screens
         };
         var body = Stack(12, Instr("Подключение к USTU_CORP"), Marquee(animate), Items(rows));
         if (canOpenWifi)
-            body.Children.Add(Note(OrbKind.Info, "Если окно входа не появилось, нажмите «Открыть Wi-Fi Windows», раскройте список доступных сетей и выберите USTU_CORP. Введите логин и пароль, если Windows их запросит."));
+            body.Children.Add(Note(OrbKind.Info, "Дождитесь ответа Windows. Если появится уведомление о входе в USTU_CORP, откройте его. Вводите логин и пароль только в окне Windows."));
 
         WizardButton cancel = new("Отмена", nav.CancelConnect);
         return new(
@@ -275,9 +282,9 @@ public static class Screens
     private static WizardScreen Connected(WizardOutcome o, INavigator nav) => new(
         Stack(12, [
             Head(OrbKind.Ok, "Подключено к USTU_CORP", "Сертификат сервера проверен, IP-адрес получен."),
-            P(o.Target?.AutoConnect is true
-                ? "Профиль USTU_CORP настроен. В зоне сети Windows сможет подключаться автоматически."
-                : "Профиль USTU_CORP настроен. В следующий раз выберите USTU_CORP в списке сетей Windows: мастер для этого не нужен."),
+            P(o.Target is { AutoConnect: true } target
+                ? $"Автоподключение включено в общем профиле {target.ProfileName}. Каждый пользователь входит в сеть со своими данными."
+                : "Для ручного подключения выберите USTU_CORP в списке сетей Windows."),
             Note(OrbKind.Info, "Если связь начнёт рваться, запустите мастер и выберите «Связь есть, но рвётся: найти причину»."),
             JournalNote(o),
             .. (o.Notes ?? []).Where(n => !IsCoveredByJournalWarning(n, o.JournalWarning)).Distinct().Take(2).Select(n => (UIElement)Note(OrbKind.Warn, n)),
@@ -409,15 +416,31 @@ public static class Screens
             false => ObservationChip(OrbKind.Bad, "IP-адрес: нет"),
             null => ObservationChip(OrbKind.Unknown, "IP-адрес: неизвестно"),
         };
-        if (o.ProfileChanged) yield return ObservationChip(OrbKind.Warn, "Профиль изменён");
+        if (ProfileStatus(o.ProfileComparison, o.ProfileChanged) is { } p) yield return ObservationChip(p.Kind, p.Chip);
     }
+
+    /// <summary>
+    /// Итог сверки профиля для экрана и журнала. Совпадение не показывается. Отсутствие эталона и ошибка чтения
+    /// показываются отдельно от подтверждённого изменения и не дают совета по профилю.
+    /// </summary>
+    public static (OrbKind Kind, string Chip, string Row)? ProfileStatus(ProfileComparison? comparison, bool changed) => comparison switch
+    {
+        ProfileComparison.Changed => (OrbKind.Warn, "Профиль изменён", "отличается от последней проверенной версии"),
+        ProfileComparison.Missing => (OrbKind.Warn, "Профиль удалён", "удалён после последней сверки"),
+        ProfileComparison.NoReference => (OrbKind.Unknown, "Профиль: нет эталона", "нет проверенной версии для сравнения"),
+        ProfileComparison.ProfileUnreadable => (OrbKind.Unknown, "Профиль: не прочитан", "не удалось прочитать, сверка не выполнена"),
+        ProfileComparison.ReferenceUnreadable => (OrbKind.Unknown, "Профиль: журнал недоступен", "журнал мастера не прочитан, сверка не выполнена"),
+        ProfileComparison.ActiveUnknown => (OrbKind.Unknown, "Профиль: не определён", "не удалось определить активный профиль"),
+        null when changed => (OrbKind.Warn, "Профиль изменён", "отличается от последней проверенной версии"),
+        _ => null,
+    };
 
     private static IEnumerable<Row> ObservationRows(ObservationSet o)
     {
         yield return SignalRow(o.SignalQuality);
         yield return o.DropCount is { } d ? new(d >= 2 ? OrbKind.Warn : OrbKind.Ok, "Обрывы за 10 минут", d.ToString())
             : new(OrbKind.Unknown, "Обрывы за 10 минут", "неизвестно");
-        if (o.ProfileChanged) yield return new(OrbKind.Warn, "Профиль", "отличается от последней проверенной версии");
+        if (ProfileStatus(o.ProfileComparison, o.ProfileChanged) is { } p) yield return new(p.Kind, "Профиль", p.Row);
         if (!o.FailureStageNotApplicable)
             yield return o.Stage is { } st ? new(OrbKind.Warn, "Этап отказа", RuleExplainer.StageName(st)) : new(OrbKind.Unknown, "Этап отказа", "не определён");
         if (o.HasIpConfig is not null) yield return IpRow(o.HasIpConfig);
@@ -507,6 +530,8 @@ public static class Screens
         if (acts.Count > 0)
             parts.Add((acts.Count == 1 ? "Правило " : "Правила ") + string.Join(", ", acts.Select(x => $"{x.RuleNumber} ({x.Degree.ToString("0.00", Ru)})")) + ".");
         if (a.ProfileVersion is { } v) parts.Add($"Профиль {v[..8]}{(a.ProfileChanged ? " изменён после сверки" : " прошёл сверку")}.");
+        else if (ProfileStatus(a.ProfileComparison, a.ProfileChanged) is { } p)
+            parts.Add($"Профиль{(a.ProfileName is { } pn ? " " + pn : "")}: {p.Row}.");
         var s = new StackPanel();
         s.Children.Add(Subhead(head));
         if (parts.Count > 0) s.Children.Add(P(string.Join(" ", parts), DarkGrey));
@@ -520,7 +545,7 @@ public static class Screens
             Instr("Чем опасен корневой сертификат УлГТУ в Windows"),
             P("Сертификат из хранилища «Доверенные корневые центры сертификации» Windows считает надёжным для всего, что им подписано: сайтов, программ, почты. Если закрытый ключ этого центра попадёт к посторонним, они смогут выпустить сертификат для любого сайта, и браузер не покажет предупреждения."),
             Subhead("Как мастер обходится без установки"),
-            P("Сертификат сервера wifi.ulstu.ru мастер проверяет по встроенному корню УлГТУ. В профиль USTU_CORP записывается отпечаток сервера. Windows сверяет его при полном входе в сеть. При несовпадении Windows прерывает подключение до передачи пароля серверу."),
+            P("Сертификат сервера wifi.ulstu.ru мастер проверяет по встроенному корню УлГТУ. В профиль сети USTU_CORP записывается отпечаток сервера. Windows сверяет его при полном входе в сеть. При несовпадении Windows прерывает подключение до передачи пароля серверу."),
             Subhead("Если сертификат уже установлен"),
             P("Его можно удалить в оснастке certmgr.msc: «Доверенные корневые центры сертификации», затем «Сертификаты». Мастеру он не нужен.")),
         [new("Закрыть", nav.Main, true)], nav.Main, -1);

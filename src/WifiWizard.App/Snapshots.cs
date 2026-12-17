@@ -41,6 +41,7 @@ public static class Snapshots
         var nav = new NoNav();
         var engine = new FuzzyInferenceEngine(JsonRuleRepository.Default());
         var target = ProfileTarget.UstuCorp(TrustAnchor.ConfirmedServerThumbprint);
+        var automatic = target.ForMode(true);
         var day = new DateTimeOffset(2026, 12, 9, 0, 0, 0, TimeZoneInfo.Local.GetUtcOffset(DateTime.Now));
         var connecting = new ConnectView(true, "E366FC36A1B2C3D4", day.AddHours(15).AddMinutes(31).AddSeconds(24));
 
@@ -105,9 +106,10 @@ public static class Snapshots
             ("CertificateImportRejected", Screens.CertificateImportOutcome(importRejected, nav)),
             ("Check", Screens.Check(check, nav)),
             ("Profile", Screens.Profile(profile, target, nav)),
+            ("ProfileAutoConnect", Screens.Profile(new(ProfileState.Absent, null, null), automatic, nav)),
             ("Connect", Screens.Connecting(connecting, nav, animate: false)),
             ("ConnectIp", Screens.Connecting(connecting with { SignedIn = true }, nav, animate: false)),
-            ("ConnectedAutoConnect", Screens.Outcome(new(WizardOutcomeKind.Connected, Target: target with { AutoConnect = true }),
+            ("ConnectedAutoConnect", Screens.Outcome(new(WizardOutcomeKind.Connected, Target: automatic),
                 unstable: false, engine.Rules, nav)),
             ("CertFail", Screens.Outcome(cert, false, engine.Rules, nav)),
             ("NeedData", Screens.Outcome(need, false, engine.Rules, nav)),

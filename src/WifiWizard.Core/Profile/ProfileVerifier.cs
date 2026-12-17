@@ -66,7 +66,9 @@ public static class ProfileVerifier
 
         EqB("Запрет диалога доверия (DisablePrompt)", true, p.DisablePrompt);
         if (!p.Phase2Pap) m.Add(new("Внутренний метод", "PAP", null));
-        EqB("Конфиденциальность идентификации", false, p.IdentityPrivacy);
+        EqB("Конфиденциальность идентификации", true, p.IdentityPrivacy);
+        if (!p.HasExpectedAnonymousIdentity)
+            m.Add(new("Внешнее имя (AnonymousIdentity)", ProfileXmlBuilder.AnonymousIdentity, "отсутствует или отличается"));
 
         return new(m);
     }

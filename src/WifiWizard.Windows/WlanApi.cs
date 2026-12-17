@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using WifiWizard.Core.Profile;
 using WifiWizard.Core.Wlan;
 
 namespace WifiWizard.Windows;
@@ -80,19 +81,38 @@ public sealed class WlanApi : IWlanApi, IDisposable
         finally { Native.WlanFreeMemory(list); }
     }
 
-    public string? GetProfileXml(Guid interfaceId, string profileName)
+    public string? GetProfileXml(Guid interfaceId, string profileName) => GetProfile(interfaceId, profileName)?.Xml;
+
+    public InstalledProfile? GetProfile(Guid interfaceId, string profileName)
     {
         uint flags = 0;
         var rc = Native.WlanGetProfile(_handle, ref interfaceId, profileName, IntPtr.Zero, out var xml, ref flags, out _);
         if (rc == WlanException.NotFound) return null;
         Check("WlanGetProfile", rc);
-        try { return Marshal.PtrToStringUni(xml); }
+        try
+        {
+            return new(Marshal.PtrToStringUni(xml)!, ScopeFromFlags(flags));
+        }
         finally { Native.WlanFreeMemory(xml); }
     }
 
-    public void SetProfile(Guid interfaceId, string profileXml)
+    /// <summary>Флаги WlanGetProfile: WLAN_PROFILE_GROUP_POLICY важнее WLAN_PROFILE_USER, без флагов профиль общий.</summary>
+    internal static ProfileScope ScopeFromFlags(uint flags) =>
+        (flags & ProfileGroupPolicy) != 0 ? ProfileScope.GroupPolicy
+        : (flags & ProfileUser) != 0 ? ProfileScope.CurrentUser : ProfileScope.AllUsers;
+
+    /// <summary>Флаги WlanSetProfile. Профиль групповой политики приложение не записывает.</summary>
+    internal static uint FlagsForScope(ProfileScope scope) => scope switch
     {
-        var rc = Native.WlanSetProfile(_handle, ref interfaceId, ProfileUser, profileXml, null, true, IntPtr.Zero, out var reason);
+        ProfileScope.CurrentUser => ProfileUser,
+        ProfileScope.AllUsers => 0,
+        _ => throw new ArgumentOutOfRangeException(nameof(scope))
+    };
+
+    public void SetProfile(Guid interfaceId, string profileXml, ProfileScope scope, bool overwrite)
+    {
+        var flags = FlagsForScope(scope);
+        var rc = Native.WlanSetProfile(_handle, ref interfaceId, flags, profileXml, null, overwrite, IntPtr.Zero, out var reason);
         if (rc != 0)
             throw new WlanException($"WlanSetProfile (код причины {reason})", rc);
     }
@@ -130,6 +150,7 @@ public sealed class WlanApi : IWlanApi, IDisposable
     private const int AvailableNetworkSize = 628;          // WLAN_AVAILABLE_NETWORK
     private const int OpcodeCurrentConnection = 7;         // wlan_intf_opcode_current_connection
     private const int ErrorInvalidState = 5023;
+    private const uint ProfileGroupPolicy = 1;             // WLAN_PROFILE_GROUP_POLICY
     private const uint ProfileUser = 2;                    // WLAN_PROFILE_USER: профиль текущего пользователя
 
     private static class Native

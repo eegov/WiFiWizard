@@ -83,8 +83,8 @@ public partial class App : Application
         public IReadOnlyList<WlanInterfaceInfo> GetInterfaces() => throw error;
         public WlanConnectionInfo? GetCurrentConnection(Guid interfaceId) => throw error;
         public IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId) => throw error;
-        public string? GetProfileXml(Guid interfaceId, string profileName) => throw error;
-        public void SetProfile(Guid interfaceId, string profileXml) => throw error;
+        public InstalledProfile? GetProfile(Guid interfaceId, string profileName) => throw error;
+        public void SetProfile(Guid interfaceId, string profileXml, ProfileScope scope, bool overwrite) => throw error;
         public void Connect(Guid interfaceId, string profileName) => throw error;
     }
 }

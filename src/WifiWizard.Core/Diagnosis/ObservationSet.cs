@@ -22,6 +22,28 @@ public static class Features
     };
 }
 
+/// <summary>
+/// Итог сверки профиля, через который подключена Windows, с последней проверенной мастером версией
+/// этого профиля (SSID, адаптер, имя). Признак profileChanged истинен только для Changed и Missing.
+/// </summary>
+public enum ProfileComparison
+{
+    /// <summary>Профиль совпадает с последней проверенной версией.</summary>
+    Matches,
+    /// <summary>Профиль отличается от последней проверенной версии.</summary>
+    Changed,
+    /// <summary>Проверенный профиль удалён: Windows его не находит.</summary>
+    Missing,
+    /// <summary>Для этого профиля на адаптере нет проверенной версии: сравнивать не с чем.</summary>
+    NoReference,
+    /// <summary>Профиль не удалось прочитать из Windows.</summary>
+    ProfileUnreadable,
+    /// <summary>Журнал мастера не прочитан: проверенная версия неизвестна.</summary>
+    ReferenceUnreadable,
+    /// <summary>Не удалось определить, через какой профиль подключена Windows.</summary>
+    ActiveUnknown,
+}
+
 /// <summary>Набор наблюдений. null означает «неизвестно» (ТЗ п. 4.3).</summary>
 public sealed record ObservationSet(
     int? SignalQuality = null,
@@ -41,6 +63,17 @@ public sealed record ObservationSet(
 
     /// <summary>Для текущего подключения этап отказа неприменим.</summary>
     public bool FailureStageNotApplicable { get; init; }
+
+    /// <summary>
+    /// Как сверялся профиль (null: сверка не выполнялась). Нечёткий вывод использует только ProfileChanged:
+    /// отсутствие эталона или ошибка чтения не делают признак неизвестным, чтобы исправная связь
+    /// не требовала дополнительных данных. Журнал отмечает такой признак как неизвестный.
+    /// </summary>
+    public ProfileComparison? ProfileComparison { get; init; }
+
+    /// <summary>Признак profileChanged установлен по сверке с эталоном (или сверка не описана).</summary>
+    public bool ProfileChangeKnown => ProfileComparison is null
+        or Diagnosis.ProfileComparison.Matches or Diagnosis.ProfileComparison.Changed or Diagnosis.ProfileComparison.Missing;
 
     private static int? CheckSignal(int? v) => v is null or (>= 0 and <= 100) ? v
         : throw new ArgumentOutOfRangeException(nameof(SignalQuality), v, "Качество сигнала должно быть от 0 до 100 %.");

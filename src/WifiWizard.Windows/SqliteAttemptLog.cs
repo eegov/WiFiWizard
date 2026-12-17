@@ -40,6 +40,7 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
             _db.DefaultTimeout = timeoutSeconds;
             Exec("PRAGMA foreign_keys = ON;");
             Exec(Schema);
+            MigrateAttemptColumns();
             _ruleVersion = rules.Version;
             SeedRules(rules);
         }
@@ -50,10 +51,19 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
         }
     }
 
+    private bool _disposed;
+
+    /// <summary>Закрыть журнал. Вызовы после закрытия (фоновая операция при выходе) дают ObjectDisposedException.</summary>
     public void Dispose()
     {
-        lock (_sync) _db.Dispose();
+        lock (_sync)
+        {
+            _disposed = true;
+            _db.Dispose();
+        }
     }
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
 
     private const string Schema = """
         CREATE TABLE IF NOT EXISTS LinguisticVariable (
@@ -74,7 +84,7 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
         CREATE TABLE IF NOT EXISTS ConnectionAttempt (
             attemptId INTEGER PRIMARY KEY, startedAt TEXT NOT NULL, ssid TEXT NOT NULL, adapterId TEXT,
             profileVersion TEXT, profileChanged INTEGER NOT NULL, result TEXT NOT NULL,
-            failureCode TEXT, failureDescription TEXT);
+            failureCode TEXT, failureDescription TEXT, profileName TEXT, profileCheck TEXT);
         CREATE TABLE IF NOT EXISTS Observation (
             observationId INTEGER PRIMARY KEY, attemptId INTEGER NOT NULL REFERENCES ConnectionAttempt(attemptId),
             featureCode TEXT NOT NULL, value TEXT, isKnown INTEGER NOT NULL);
@@ -86,6 +96,21 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
             checkId INTEGER NOT NULL REFERENCES DiagnosticCheck(checkId), score REAL NOT NULL, rank INTEGER NOT NULL,
             explanation TEXT NOT NULL);
         """;
+
+    /// <summary>
+    /// Журнал до v0.2.0 не хранил имя профиля и итог сверки. Колонки добавляются в конец таблицы;
+    /// у старых записей они пустые, и такие записи эталоном не считаются. Схема читается и меняется
+    /// в одной транзакции BEGIN IMMEDIATE: второй одновременно запущенный мастер ждёт и видит уже новые колонки.
+    /// </summary>
+    private void MigrateAttemptColumns() => InTransaction(() =>
+    {
+        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var c = Command("PRAGMA table_info(ConnectionAttempt)"))
+        using (var r = c.ExecuteReader())
+            while (r.Read()) columns.Add(r.GetString(1));
+        foreach (var column in new[] { "profileName", "profileCheck" })
+            if (!columns.Contains(column)) Exec($"ALTER TABLE ConnectionAttempt ADD COLUMN {column} TEXT");
+    });
 
     private void SeedRules(RuleBase rules) => InTransaction(() =>
     {
@@ -142,19 +167,25 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
     public long Append(AttemptRecord a)
     {
         long id = 0;
-        lock (_sync) InTransaction(() => id = AppendCore(a));
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            InTransaction(() => id = AppendCore(a));
+        }
         return id;
     }
 
     private long AppendCore(AttemptRecord a)
     {
         Exec("""
-            INSERT INTO ConnectionAttempt (startedAt, ssid, adapterId, profileVersion, profileChanged, result, failureCode, failureDescription)
-            VALUES ($t, $s, $a, $pv, $pc, $r, $fc, $fd)
+            INSERT INTO ConnectionAttempt (startedAt, ssid, adapterId, profileVersion, profileChanged, result, failureCode, failureDescription,
+                profileName, profileCheck)
+            VALUES ($t, $s, $a, $pv, $pc, $r, $fc, $fd, $pn, $pk)
             """,
             ("$t", a.StartedAt.ToString("O", CultureInfo.InvariantCulture)), ("$s", a.Ssid), ("$a", a.AdapterId?.ToString()),
             ("$pv", a.ProfileVersion), ("$pc", a.ProfileChanged ? 1L : 0L), ("$r", a.Result.ToString()),
-            ("$fc", a.FailureCode), ("$fd", a.FailureDescription));
+            ("$fc", a.FailureCode), ("$fd", a.FailureDescription), ("$pn", a.ProfileName),
+            ("$pk", a.Observations?.ProfileComparison?.ToString()));
         var id = Scalar<long>("SELECT last_insert_rowid()");
 
         if (a.Observations is { } o)
@@ -164,7 +195,7 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
             foreach (var (code, value) in new (string, object?)[]
             {
                 (Features.Signal, o.SignalQuality), (Features.Drops, o.DropCount), (Features.Stage, stage),
-                (Features.Ip, o.HasIpConfig), (Features.ProfileChanged, o.ProfileChanged),
+                (Features.Ip, o.HasIpConfig), (Features.ProfileChanged, o.ProfileChangeKnown ? o.ProfileChanged : null),
             })
                 Exec("INSERT INTO Observation (attemptId, featureCode, value, isKnown) VALUES ($a, $f, $v, $k)",
                     ("$a", id), ("$f", code), ("$v", value is null ? null : Convert.ToString(value, CultureInfo.InvariantCulture)), ("$k", value is null ? 0L : 1L));
@@ -187,20 +218,29 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
 
     public IReadOnlyList<LoggedAttempt> Recent(int count, int offset = 0, long? throughId = null)
     {
-        lock (_sync) return ReadRecent(count, offset, throughId ?? long.MaxValue);
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            return ReadRecent(count, offset, throughId ?? long.MaxValue);
+        }
     }
 
     private IReadOnlyList<LoggedAttempt> ReadRecent(int count, int offset, long throughId)
     {
-        var heads = new List<(long Id, DateTimeOffset T, string Ssid, Guid? A, string? Pv, bool Pc, AttemptResult R, string? Fc, string? Fd)>();
+        var heads = new List<(long Id, DateTimeOffset T, string Ssid, Guid? A, string? Pv, bool Pc, AttemptResult R, string? Fc, string? Fd,
+            string? Pn, ProfileComparison? Pk)>();
         using (var cmd = Command("""
-            SELECT * FROM ConnectionAttempt WHERE attemptId <= $throughId ORDER BY attemptId DESC LIMIT $n OFFSET $offset
+            SELECT attemptId, startedAt, ssid, adapterId, profileVersion, profileChanged, result, failureCode, failureDescription,
+                profileName, profileCheck
+            FROM ConnectionAttempt WHERE attemptId <= $throughId ORDER BY attemptId DESC LIMIT $n OFFSET $offset
             """, ("$throughId", throughId), ("$n", count), ("$offset", offset)))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
                 heads.Add((r.GetInt64(0), DateTimeOffset.Parse(r.GetString(1), CultureInfo.InvariantCulture), r.GetString(2),
                     r.IsDBNull(3) ? null : Guid.Parse(r.GetString(3)), r.IsDBNull(4) ? null : r.GetString(4), r.GetInt64(5) != 0,
-                    Enum.Parse<AttemptResult>(r.GetString(6)), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8)));
+                    Enum.Parse<AttemptResult>(r.GetString(6)), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8),
+                    r.IsDBNull(9) ? null : r.GetString(9),
+                    !r.IsDBNull(10) && Enum.TryParse<ProfileComparison>(r.GetString(10), out var pk) ? pk : null));
 
         return heads.Select(h => new LoggedAttempt(h.Id, h.T, h.Ssid, h.A, h.Pv, h.Pc, h.R, h.Fc, h.Fd,
             Read("SELECT featureCode, value, isKnown FROM Observation WHERE attemptId = $a ORDER BY observationId", h.Id,
@@ -210,17 +250,23 @@ public sealed class SqliteAttemptLog : IAttemptLog, IDisposable
                 WHERE ra.attemptId = $a ORDER BY ra.activationId
                 """, h.Id, r => new LoggedActivation((int)r.GetInt64(0), r.GetString(1), r.GetDouble(2))),
             Read("SELECT checkId, score, rank, explanation FROM Recommendation WHERE attemptId = $a ORDER BY rank", h.Id,
-                r => new LoggedRecommendation((DiagnosticCheck)(r.GetInt64(0) - 1), r.GetDouble(1), (int)r.GetInt64(2), r.GetString(3)))
+                r => new LoggedRecommendation((DiagnosticCheck)(r.GetInt64(0) - 1), r.GetDouble(1), (int)r.GetInt64(2), r.GetString(3))),
+            h.Pn, h.Pk
         )).ToList();
     }
 
-    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId)
+    /// <summary>Эталон: версия из последней записи со сверкой этого профиля на этом адаптере.</summary>
+    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId, string profileName)
     {
         lock (_sync)
+        {
+            ThrowIfDisposed();
             return ScalarOrNull("""
                 SELECT profileVersion FROM ConnectionAttempt
-                WHERE ssid = $s AND adapterId = $a AND profileVersion IS NOT NULL ORDER BY attemptId DESC LIMIT 1
-                """, ("$s", ssid), ("$a", adapterId.ToString())) as string;
+                WHERE ssid = $s AND adapterId = $a AND profileName = $n AND profileVersion IS NOT NULL
+                ORDER BY attemptId DESC LIMIT 1
+                """, ("$s", ssid), ("$a", adapterId.ToString()), ("$n", profileName)) as string;
+        }
     }
 
     // ---- служебное ----

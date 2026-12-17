@@ -12,7 +12,6 @@ namespace WifiWizard.Core.Tests;
 internal sealed class MemoryLog : IAttemptLog
 {
     public List<AttemptRecord> Records { get; } = [];
-    public string? Verified { get; set; }
     public Func<AttemptRecord, Exception?>? FailAppend { get; set; }
     public Func<Exception?>? FailLastVerified { get; set; }
 
@@ -25,10 +24,12 @@ internal sealed class MemoryLog : IAttemptLog
 
     public IReadOnlyList<LoggedAttempt> Recent(int count, int offset = 0, long? throughId = null) => [];
 
-    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId)
+    /// <summary>Как SqliteAttemptLog: версия из последней записи со сверкой этого профиля на адаптере.</summary>
+    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId, string profileName)
     {
         if (FailLastVerified?.Invoke() is { } ex) throw ex;
-        return Verified;
+        return Records.LastOrDefault(r => r.Ssid == ssid && r.AdapterId == adapterId && r.ProfileName == profileName
+            && r.ProfileVersion is not null)?.ProfileVersion;
     }
 }
 
@@ -37,7 +38,14 @@ internal sealed class TestDbException(string message) : DbException(message);
 internal sealed class MutableEvents(DateTimeOffset oldest) : IWlanEventSource
 {
     public List<WlanEvent> Events { get; } = [];
-    public IReadOnlyList<WlanEvent> Read(DateTimeOffset since) => Events.Where(e => e.Time >= since).ToList();
+    /// <summary>Вызывается перед каждым чтением с его номером (с 1): журнал меняется во время ожидания.</summary>
+    public Action<int>? BeforeRead { get; set; }
+    private int _reads;
+    public IReadOnlyList<WlanEvent> Read(DateTimeOffset since)
+    {
+        BeforeRead?.Invoke(++_reads);
+        return Events.Where(e => e.Time >= since).ToList();
+    }
     public DateTimeOffset? OldestEventTime() => oldest;
 }
 
@@ -157,12 +165,14 @@ public class WizardTests
 
         Assert.False(wizard.ReadAutoConnect());
         Assert.True(wizard.SetAutoConnect(true).Saved);
-        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], DefaultTarget with { AutoConnect = true }).IsValid);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[ProfileTarget.AutoProfileName], DefaultTarget.ForMode(true)).IsValid);
+        Assert.Equal(ProfileScope.AllUsers, r.Wlan.Scopes[(A, ProfileTarget.AutoProfileName)]);
+        Assert.Equal(ProfileXmlBuilder.Build(DefaultTarget), r.Wlan.Profiles[DefaultTarget.ProfileName]);
 
         var restarted = r.Build(certificateStore: store, modeStore: preference);
         Assert.True(restarted.ReadAutoConnect());
         Assert.Equal(CertificateImportStatus.ProfileUpdated, restarted.ImportCertificate("new-server.cer").Status);
-        var target = cert.Target! with { AutoConnect = true };
+        var target = cert.Target!.ForMode(true);
         var check = await restarted.CheckAsync();
         Assert.Equal(target, check.Target);
         Assert.True(check.Profile!.IsUpToDate);
@@ -171,10 +181,994 @@ public class WizardTests
         r.ConnectOk(71);
         Assert.True(restarted.SetAutoConnect(false).Saved);
         Assert.False(restarted.ReadAutoConnect());
-        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[target.ProfileName], cert.Target!).IsValid);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[target.ProfileName], target with { AutoConnect = false }).IsValid);
+        Assert.Equal(ProfileScope.AllUsers, r.Wlan.Scopes[(A, target.ProfileName)]);
+        // Импорт обновил и существующий личный профиль, оставив его в ручном режиме.
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], cert.Target!).IsValid);
         Assert.Equal(WlanInterfaceState.Connected, r.Wlan.Connection?.State);
         Assert.Equal(0, r.Wlan.ConnectCalls);
-        Assert.Equal(3, r.Log.Records.Count(x => x.Result == AttemptResult.ProfileApplied));
+        // Три проверенные записи до отключения и проверенная версия общего профиля в ручном режиме после него.
+        Assert.Equal(4, r.Log.Records.Count(x => x.Result == AttemptResult.ProfileApplied));
+    }
+
+    /// <summary>Личный профиль v0.1.1: USTU_CORP в режиме auto, логин во внешнем имени (IdentityPrivacy=false).</summary>
+    /// <remarks>
+    /// Fixtures/v0.1.1-personal-auto.xml записан ProfileXmlBuilder.Build из исходников v0.1.1 (коммит 6a3e3ee,
+    /// он указан в ProductVersion опубликованного EXE) для ProfileTarget.UstuCorp(встроенный отпечаток) с AutoConnect.
+    /// Текущий построитель XML здесь не участвует.
+    /// </remarks>
+    private static string LegacyPersonalXml() =>
+        File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "v0.1.1-personal-auto.xml"));
+
+    private static string Mode(string xml) => ProfileXmlReader.Parse(xml).ConnectionMode!;
+
+    /// <summary>Запись журнала о сверке профиля мастером: она задаёт эталон этого имени.</summary>
+    private static void Seed(Rig r, string profileName, string xml, AttemptResult result = AttemptResult.ProfileApplied, Guid? adapter = null) =>
+        r.Log.Append(new(Now, ProfileTarget.UstuSsid, adapter ?? A, ProfileService.Version(xml), false, result, null, ProfileName: profileName));
+
+    private static int CountOf(string text, string part) => (text.Length - text.Replace(part, "").Length) / part.Length;
+
+    /// <summary>Общий профиль в Windows для всех пользователей.</summary>
+    private static string SharedAuto(Rig r, ProfileTarget? target = null)
+    {
+        var auto = target is { ProfileName: ProfileTarget.AutoProfileName } shared ? shared : (target ?? DefaultTarget).ForMode(true);
+        var xml = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Profiles[auto.ProfileName] = xml;
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        return xml;
+    }
+
+    private static WlanConnectionInfo Retrying(string profile = ProfileTarget.AutoProfileName) =>
+        new("USTU_CORP", profile, 60, WlanInterfaceState.Authenticating);
+
+    [Fact]
+    public void Disable_stops_auto_connect_while_windows_retries_without_connecting_or_disconnecting()
+    {
+        var r = Campus();
+        SharedAuto(r);
+        r.Wlan.Connection = Retrying();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+
+        var result = r.Build(modeStore: modes).SetAutoConnect(false);
+
+        Assert.True(result.Saved, result.Message);
+        Assert.Contains("мастер не прерывает", result.Message);
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.AutoProfileName]));
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+        Assert.Equal(Retrying(), r.Wlan.Connection);
+        Assert.False(modes.ReadAutoConnect());
+    }
+
+    [Fact]
+    public void Enable_still_waits_while_windows_is_connecting()
+    {
+        var r = Campus();
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.Connection = Retrying(ProfileTarget.UstuSsid);
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(true);
+
+        Assert.False(result.Saved);
+        Assert.Contains("Дождитесь завершения", result.Message);
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+    }
+
+    [Fact]
+    public void Disable_while_windows_retries_without_rights_reports_that_auto_connect_remains()
+    {
+        var r = Campus();
+        var xml = SharedAuto(r);
+        r.Wlan.Connection = Retrying();
+        r.Wlan.DeniedScopes.Add(ProfileScope.AllUsers);
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("не во всех профилях", result.Message);
+        Assert.Equal(xml, r.Wlan.Profiles[ProfileTarget.AutoProfileName]);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+    }
+
+    [Fact]
+    public void Disable_reports_shared_auto_profile_that_the_wizard_does_not_manage()
+    {
+        // Профиль с именем USTU_CORP-Auto в личной области (создан не мастером) подключается автоматически.
+        var r = Campus();
+        var auto = DefaultTarget.ForMode(true);
+        var xml = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Profiles[auto.ProfileName] = xml;
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.CurrentUser;
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("подключается автоматически", result.Message);
+        Assert.Equal(xml, r.Wlan.Profiles[auto.ProfileName]);
+    }
+
+    [Fact]
+    public void Disable_does_not_report_success_when_mode_of_a_foreign_profile_cannot_be_confirmed()
+    {
+        // Общий профиль задан групповой политикой и подключается автоматически,
+        // повторное чтение отклонено. Прежний код читал режим второй раз и при отказе молча считал профиль ручным.
+        var r = Campus();
+        var auto = DefaultTarget.ForMode(true);
+        var xml = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Profiles[auto.ProfileName] = xml;
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.GroupPolicy;
+        r.Wlan.BeforeProfileRead = (name, n) =>
+        {
+            if (name == auto.ProfileName && n >= 2) throw new WlanException("WlanGetProfile", WlanException.AccessDenied);
+        };
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.DoesNotContain("Автоподключение отключено.", result.Message);
+        Assert.Contains("подключается автоматически", result.Message);
+        Assert.Equal(xml, r.Wlan.Profiles[auto.ProfileName]);
+    }
+
+    [Fact]
+    public void Disable_reports_foreign_profile_whose_xml_cannot_be_read_as_unconfirmed()
+    {
+        var r = Campus();
+        r.Wlan.Profiles[ProfileTarget.AutoProfileName] = "<WLANProfile>повреждён";
+        r.Wlan.Scopes[(A, ProfileTarget.AutoProfileName)] = ProfileScope.GroupPolicy;
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("проверить не удалось", result.Message);
+    }
+
+    [Fact]
+    public async Task Personal_profile_of_another_network_blocks_connect_without_writing()
+    {
+        // Профиль другой сети на уровне мастера: проверка и подключение не меняют чужой профиль.
+        var r = Campus();
+        var other = ProfileXmlBuilder.Build(DefaultTarget with { Ssid = "HOME_NET" });
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = other;
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        var check = await wizard.CheckAsync();
+        var outcome = await wizard.ConnectAsync(A);
+
+        Assert.Contains("другой сети", string.Join(" ", check.Items.Select(i => i.Value).Concat(check.Notes).Append(check.BlockReason ?? "")));
+        Assert.NotEqual(WizardOutcomeKind.Connected, outcome.Kind);
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+        Assert.Equal(other, r.Wlan.Profiles[ProfileTarget.UstuSsid]);
+    }
+
+    [Fact]
+    public async Task Certificate_rejection_is_kept_when_the_next_windows_attempt_fails_for_another_reason()
+    {
+        // Между опросами журнала 12013/0x80090325, 8002, затем быстрый автоповтор 229378.
+        var r = Campus();
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.OnConnect = () =>
+        {
+            r.Event(12011, 1, "0xa");
+            r.Event(12013, 2, "0xa", 0x50005, 0x80420300, 0x80090325);
+            r.Event(8002, 3, "0xa", 163851);
+            r.Event(8002, 4, "0xb", 229378);
+        };
+
+        var outcome = await r.Build(modeStore: new MemoryConnectionMode()).ConnectAsync(A);
+
+        Assert.Equal(WizardOutcomeKind.CertificateRejected, outcome.Kind);
+        Assert.Equal("0x80090325", outcome.Failure!.Code);
+        Assert.Null(outcome.Diagnosis);
+    }
+
+    [Fact]
+    public void Confirmed_reconnection_after_certificate_rejection_clears_it()
+    {
+        // Восстановление после отказа сертификата: в следующей попытке 12012 и 8001, связь есть.
+        var r = Campus(83);
+        r.Wlan.Connection = new("USTU_CORP", ProfileTarget.UstuSsid, 83, WlanInterfaceState.Connected);
+        r.Event(12011, -300, "0xa");
+        r.Event(12013, -299, "0xa", 0x50005, 0x80420300, 0x80090325);
+        r.Event(8002, -298, "0xa", 163851);
+        r.Event(12011, -200, "0xb");
+        r.Event(12012, -199, "0xb");
+        r.Event(8001, -198, "0xb");
+
+        var outcome = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.NotEqual(WizardOutcomeKind.CertificateRejected, outcome.Kind);
+        Assert.Null(outcome.Failure);
+    }
+
+    [Fact]
+    public void Disable_reports_personal_auto_profile_in_another_scope_even_if_a_second_read_is_denied()
+    {
+        // P1-4 для личного профиля: режим берётся из того же чтения, повторное чтение не нужно.
+        var r = Campus();
+        SharedAuto(r);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget with { AutoConnect = true });
+        r.Wlan.Scopes[(A, ProfileTarget.UstuSsid)] = ProfileScope.AllUsers;
+        r.Wlan.BeforeProfileRead = (name, n) =>
+        {
+            if (name == ProfileTarget.UstuSsid && n >= 2) throw new WlanException("WlanGetProfile", WlanException.AccessDenied);
+        };
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.DoesNotContain("Автоподключение отключено.", result.Message);
+        Assert.Contains("создан не мастером и подключается автоматически", result.Message);
+        Assert.Equal("auto", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+    }
+
+    [Fact]
+    public void Disable_reports_unreadable_personal_profile_in_another_scope_as_unconfirmed()
+    {
+        var r = Campus();
+        SharedAuto(r);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = "<WLANProfile>повреждён";
+        r.Wlan.Scopes[(A, ProfileTarget.UstuSsid)] = ProfileScope.AllUsers;
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("режим подключения проверить не удалось", result.Message);
+    }
+
+    [Theory]
+    [InlineData(ProfileScope.CurrentUser)]
+    [InlineData(ProfileScope.AllUsers)]
+    public void Disable_ignores_personal_name_used_by_another_network(ProfileScope scope)
+    {
+        // Профиль USTU_CORP другой сети к USTU_CORP не подключается: проблемой для отключения он не считается.
+        var r = Campus();
+        SharedAuto(r);
+        var other = ProfileXmlBuilder.Build(DefaultTarget with { Ssid = "HOME_NET", AutoConnect = true });
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = other;
+        r.Wlan.Scopes[(A, ProfileTarget.UstuSsid)] = scope;
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.True(result.Saved, result.Message);
+        Assert.DoesNotContain("подключается автоматически", result.Message ?? "");
+        Assert.Equal(other, r.Wlan.Profiles[ProfileTarget.UstuSsid]);
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.AutoProfileName]));
+    }
+
+    [Fact]
+    public void Later_802_1x_success_alone_clears_certificate_rejection()
+    {
+        // 12012 в более поздней попытке доказывает, что сертификат принят, даже если 8001 не было.
+        var r = Campus();
+        r.Event(12011, -300, "0xa");
+        r.Event(12013, -299, "0xa", 0x50005, 0x80420300, 0x80090325);
+        r.Event(8002, -298, "0xa", 163851);
+        r.Event(12011, -200, "0xb");
+        r.Event(12012, -199, "0xb");
+        r.Event(8002, -198, "0xb", 229378);
+
+        var outcome = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.NotEqual(WizardOutcomeKind.CertificateRejected, outcome.Kind);
+        Assert.NotEqual(FailureStage.Certificate, outcome.Failure?.Stage);
+    }
+
+    [Fact]
+    public void Disable_reports_personal_auto_profile_in_another_scope()
+    {
+        var r = Campus();
+        SharedAuto(r);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget with { AutoConnect = true });
+        r.Wlan.Scopes[(A, ProfileTarget.UstuSsid)] = ProfileScope.AllUsers;
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("создан не мастером и подключается автоматически", result.Message);
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.AutoProfileName]));
+        Assert.Equal("auto", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+    }
+
+    [Fact]
+    public void Disable_does_not_overwrite_a_shared_profile_changed_by_another_program()
+    {
+        var r = Campus();
+        SharedAuto(r);
+        var other = ProfileXmlBuilder.Build(ProfileTarget.UstuCorp("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").ForMode(true));
+        r.Wlan.BeforeProfileRead = (name, n) =>
+        {
+            if (name == ProfileTarget.AutoProfileName && n == 2) r.Wlan.Profiles[name] = other;
+        };
+
+        var result = r.Build(modeStore: new MemoryConnectionMode()).SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("изменился во время операции", result.Message);
+        Assert.Equal(other, r.Wlan.Profiles[ProfileTarget.AutoProfileName]);
+    }
+
+    /// <summary>Исправная связь: 83 %, обрывов за 10 минут нет, IPv4 есть. Windows подключена через profileName.</summary>
+    private static Rig Healthy(string profileName)
+    {
+        var r = Campus(83);
+        r.Wlan.Connection = new("USTU_CORP", profileName, 83, WlanInterfaceState.Connected);
+        r.Event(8001, -660, "steady");
+        return r;
+    }
+
+    [Fact]
+    public void Healthy_connection_with_verified_profile_gives_no_recommendation_and_keeps_reference()
+    {
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        var xml = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, xml);
+
+        var outcome = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, outcome.Kind);
+        Assert.Equal(ProfileComparison.Matches, outcome.Observations!.ProfileComparison);
+        var entry = r.Log.Records[^1];
+        Assert.Equal(ProfileTarget.AutoProfileName, entry.ProfileName);
+        Assert.Equal(ProfileService.Version(xml), entry.ProfileVersion);
+    }
+
+    [Fact]
+    public void Shared_profile_without_own_reference_is_not_reported_changed_by_personal_history()
+    {
+        // Эталон был только у личного профиля, Windows подключена через другой.
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        SharedAuto(r);
+        var personal = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = personal;
+        Seed(r, ProfileTarget.UstuSsid, personal);
+
+        var outcome = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, outcome.Kind);
+        Assert.False(outcome.Observations!.ProfileChanged);
+        Assert.Equal(ProfileComparison.NoReference, outcome.Observations.ProfileComparison);
+        Assert.Contains(outcome.Notes!, n => n.Contains("нет проверенной мастером версии"));
+        var entry = r.Log.Records[^1];
+        Assert.Null(entry.ProfileVersion);
+        Assert.Equal(ProfileTarget.AutoProfileName, entry.ProfileName);
+        // Диагностика не создаёт эталон: повторная проверка снова без эталона.
+        Assert.Equal(ProfileComparison.NoReference, r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A).Observations!.ProfileComparison);
+    }
+
+    [Fact]
+    public void Return_to_an_older_verified_profile_is_reported_as_change()
+    {
+        // Проверены X (старый отпечаток), затем Y (новый). Другая программа вернула X.
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        var older = ProfileXmlBuilder.Build(ProfileTarget.UstuCorp("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").ForMode(true));
+        var current = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, older);
+        Seed(r, ProfileTarget.AutoProfileName, current);
+        r.Wlan.Profiles[ProfileTarget.AutoProfileName] = older;
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        var first = wizard.DiagnoseUnstable(A);
+        var second = wizard.DiagnoseUnstable(A);
+
+        foreach (var o in new[] { first, second })
+        {
+            Assert.Equal(WizardOutcomeKind.Ranked, o.Kind);
+            Assert.Equal(DiagnosticCheck.EapProfile, o.Diagnosis!.First!.Check);
+            Assert.Equal(ProfileComparison.Changed, o.Observations!.ProfileComparison);
+        }
+        Assert.Equal(ProfileService.Version(current), r.Log.LastVerifiedProfileVersion("USTU_CORP", A, ProfileTarget.AutoProfileName));
+    }
+
+    [Fact]
+    public void Mode_change_of_a_profile_returned_to_an_older_version_does_not_transfer_trust()
+    {
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        var older = ProfileXmlBuilder.Build(ProfileTarget.UstuCorp("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").ForMode(true));
+        var current = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, older);
+        Seed(r, ProfileTarget.AutoProfileName, current);
+        r.Wlan.Profiles[ProfileTarget.AutoProfileName] = older;
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        Assert.True(wizard.SetAutoConnect(false).Saved);
+
+        var manualOlder = ProfileService.Version(r.Wlan.Profiles[ProfileTarget.AutoProfileName]);
+        Assert.DoesNotContain(r.Log.Records, x => x.ProfileVersion == manualOlder);
+        Assert.Equal(ProfileComparison.Changed, wizard.DiagnoseUnstable(A).Observations!.ProfileComparison);
+    }
+
+    [Fact]
+    public void Reference_from_another_adapter_is_not_used()
+    {
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        var xml = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, xml.Replace("<DisablePrompt>true", "<DisablePrompt>false"), adapter: Guid.NewGuid());
+
+        var outcome = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.Equal(ProfileComparison.NoReference, outcome.Observations!.ProfileComparison);
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, outcome.Kind);
+    }
+
+    [Fact]
+    public void Unknown_active_profile_is_not_compared_with_fallback_target()
+    {
+        // Windows не назвала профиль. Запасная цель (личный профиль) изменена, но мастер не знает, что она активна.
+        var r = Healthy("");
+        var personal = ProfileXmlBuilder.Build(DefaultTarget);
+        Seed(r, ProfileTarget.UstuSsid, personal);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = personal.Replace("<DisablePrompt>true", "<DisablePrompt>false");
+
+        var outcome = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.Equal(ProfileComparison.ActiveUnknown, outcome.Observations!.ProfileComparison);
+        Assert.False(outcome.Observations.ProfileChanged);
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, outcome.Kind);
+        Assert.Null(r.Log.Records[^1].ProfileName);
+    }
+
+    [Fact]
+    public void Deleted_verified_profile_is_a_confirmed_change_and_deleted_unknown_profile_is_not()
+    {
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        Seed(r, ProfileTarget.AutoProfileName, ProfileXmlBuilder.Build(DefaultTarget.ForMode(true)));
+        var withReference = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+        Assert.Equal(ProfileComparison.Missing, withReference.Observations!.ProfileComparison);
+        Assert.Equal(DiagnosticCheck.EapProfile, withReference.Diagnosis!.First!.Check);
+
+        var fresh = Healthy(ProfileTarget.AutoProfileName);
+        var without = fresh.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+        Assert.Equal(ProfileComparison.NoReference, without.Observations!.ProfileComparison);
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, without.Kind);
+    }
+
+    [Fact]
+    public void Profile_read_error_and_journal_read_error_are_reported_separately()
+    {
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        var xml = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, xml);
+        r.Wlan.BeforeProfileRead = (_, _) => throw new WlanException("WlanGetProfile", WlanException.AccessDenied);
+        var unreadable = r.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+        Assert.Equal(ProfileComparison.ProfileUnreadable, unreadable.Observations!.ProfileComparison);
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, unreadable.Kind);
+        Assert.Null(unreadable.JournalWarning);
+
+        var j = Healthy(ProfileTarget.AutoProfileName);
+        SharedAuto(j);
+        j.Log.FailLastVerified = () => new TestDbException("database is locked");
+        var noJournal = j.Build(modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+        Assert.Equal(ProfileComparison.ReferenceUnreadable, noJournal.Observations!.ProfileComparison);
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, noJournal.Kind);
+        Assert.Contains("database is locked", noJournal.JournalWarning);
+    }
+
+    [Fact]
+    public async Task Failed_connect_through_another_profile_is_not_compared_with_the_target_version()
+    {
+        // Режим ручной. Мастер сверил личный профиль, а Windows подключается через общий (тоже ручной,
+        // эталона у него нет) и получает отказ EAP. Раньше общий сравнивался с версией личного.
+        var r = Campus(83);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget);
+        SharedAuto(r, DefaultTarget.ForMode(true) with { AutoConnect = false });
+        r.Wlan.OnConnect = () =>
+        {
+            r.Event(12011, 1, "0xc");
+            r.Event(12013, 2, "0xc", 0x50005, 0, 0x80420015);
+            r.Event(8002, 3, "0xc", 163851);
+            r.Wlan.Connection = new("USTU_CORP", ProfileTarget.AutoProfileName, 83, WlanInterfaceState.Disconnected);
+        };
+
+        var outcome = await r.Build(modeStore: new MemoryConnectionMode()).ConnectAsync(A);
+
+        Assert.Equal(ProfileComparison.NoReference, outcome.Observations!.ProfileComparison);
+        Assert.False(outcome.Observations.ProfileChanged);
+        Assert.DoesNotContain(outcome.Diagnosis!.Recommendations, x => x.Check == DiagnosticCheck.EapProfile);
+    }
+
+    [Fact]
+    public void Mode_change_by_the_wizard_is_not_reported_as_profile_change()
+    {
+        var r = Campus();
+        var xml = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, xml);
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        Assert.True(wizard.SetAutoConnect(false).Saved);
+        r.Wlan.Connection = new("USTU_CORP", ProfileTarget.AutoProfileName, 71, WlanInterfaceState.Connected);
+        var outcome = wizard.DiagnoseUnstable(A);
+
+        Assert.False(outcome.Observations!.ProfileChanged);
+        Assert.Equal(ProfileComparison.Matches, outcome.Observations.ProfileComparison);
+        Assert.Contains(r.Log.Records, x => x.ProfileVersion == ProfileService.Version(r.Wlan.Profiles[ProfileTarget.AutoProfileName])
+            && x.Result == AttemptResult.ProfileApplied);
+    }
+
+    [Fact]
+    public void External_change_after_mode_change_is_still_detected()
+    {
+        var r = Campus();
+        var xml = SharedAuto(r);
+        Seed(r, ProfileTarget.AutoProfileName, xml);
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+        Assert.True(wizard.SetAutoConnect(false).Saved);
+
+        r.Wlan.Profiles[ProfileTarget.AutoProfileName] = r.Wlan.Profiles[ProfileTarget.AutoProfileName]
+            .Replace("<DisablePrompt>true", "<DisablePrompt>false");
+        r.Wlan.Connection = new("USTU_CORP", ProfileTarget.AutoProfileName, 71, WlanInterfaceState.Connected);
+
+        Assert.True(wizard.DiagnoseUnstable(A).Observations!.ProfileChanged);
+    }
+
+    [Fact]
+    public void Mode_change_does_not_make_an_unverified_profile_verified()
+    {
+        var r = Campus();
+        SharedAuto(r);
+        r.Log.Append(new(Now, ProfileTarget.UstuSsid, A, "0123456789ABCDEF", false, AttemptResult.ProfileApplied, null,
+            ProfileName: ProfileTarget.AutoProfileName));
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        Assert.True(wizard.SetAutoConnect(false).Saved);
+
+        var manualVersion = ProfileService.Version(r.Wlan.Profiles[ProfileTarget.AutoProfileName]);
+        Assert.DoesNotContain(r.Log.Records, x => x.ProfileVersion == manualVersion);
+    }
+
+    [Fact]
+    public void Personal_profile_demoted_on_connect_keeps_its_verified_status()
+    {
+        // Личный профиль был проверен, мастер переводит его в ручной режим при включении автоподключения.
+        var r = Campus();
+        var personal = ProfileXmlBuilder.Build(DefaultTarget with { AutoConnect = true });
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = personal;
+        Seed(r, ProfileTarget.UstuSsid, personal, AttemptResult.Connected);
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        Assert.True(wizard.SetAutoConnect(true).Saved);
+        r.Wlan.Connection = new("USTU_CORP", ProfileTarget.UstuSsid, 71, WlanInterfaceState.Connected);
+
+        var personalCheck = wizard.DiagnoseUnstable(A).Observations!;
+        Assert.False(personalCheck.ProfileChanged);
+        Assert.Equal(ProfileComparison.Matches, personalCheck.ProfileComparison);
+    }
+
+    [Fact]
+    public async Task Shared_profile_with_unknown_pin_can_be_switched_off_and_user_connects_through_personal_profile()
+    {
+        // Путь из README: импорт не заменяет чужой отпечаток, но флажок можно снять.
+        var r = Campus();
+        const string foreignPin = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        SharedAuto(r, ProfileTarget.UstuCorp(foreignPin));
+        r.Wlan.OnConnect = () => r.ConnectOk(71);
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        var off = wizard.SetAutoConnect(false);
+        var outcome = await wizard.ConnectAsync(A);
+
+        Assert.True(off.Saved, off.Message);
+        var shared = ProfileXmlReader.Parse(r.Wlan.Profiles[ProfileTarget.AutoProfileName]);
+        Assert.Equal("manual", shared.ConnectionMode);
+        Assert.Equal("AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA AA", Assert.Single(shared.TrustedRootCAHashes));
+        Assert.Equal(WizardOutcomeKind.Connected, outcome.Kind);
+        Assert.Equal(ProfileTarget.UstuSsid, r.Wlan.LastConnectedProfile);
+    }
+
+    [Fact]
+    public async Task Connect_keeps_waiting_when_windows_starts_a_new_attempt_after_a_failure()
+    {
+        // 0xa: отказ 12013, 0xb: Windows начала новую попытку и ждёт данных. Ожидание не обрывается,
+        // а успех 0xb на третьем чтении журнала засчитывается.
+        var r = Campus();
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.OnConnect = () =>
+        {
+            r.Event(12011, 1, "0xa");
+            r.Event(12013, 2, "0xa", 0x50005, 0x80090326, 0x80090326);
+            r.Event(8002, 3, "0xa", 163851);
+            r.Event(12011, 4, "0xb");
+        };
+        r.Events.BeforeRead = n =>
+        {
+            if (n != 3) return;
+            r.Event(12012, 5, "0xb");
+            r.Event(8001, 6, "0xb");
+            r.Wlan.Connection = new("USTU_CORP", ProfileTarget.UstuSsid, 71, WlanInterfaceState.Connected);
+        };
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        var outcome = await wizard.ConnectAsync(A);
+
+        Assert.Equal(WizardOutcomeKind.Connected, outcome.Kind);
+    }
+
+    [Fact]
+    public async Task Certificate_rejection_stops_the_wizard_even_when_windows_starts_a_new_attempt()
+    {
+        // П. 4.2 ТЗ: отказ сертификата останавливает мастер сразу. Новая попытка Windows 0xb не должна
+        // продлевать ожидание: иначе на третьем чтении она «успешно» подключилась бы и скрыла отказ.
+        var r = Campus();
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.OnConnect = () =>
+        {
+            r.Event(12011, 1, "0xa");
+            r.Event(12013, 2, "0xa", 0x50005, 0x80420300, 0x80090325);
+            r.Event(8002, 3, "0xa", 163851);
+            r.Event(12011, 4, "0xb");
+        };
+        var reads = 0;
+        r.Events.BeforeRead = n =>
+        {
+            reads = n;
+            if (n != 3) return;
+            r.Event(12012, 5, "0xb");
+            r.Event(8001, 6, "0xb");
+            r.Wlan.Connection = new("USTU_CORP", ProfileTarget.UstuSsid, 71, WlanInterfaceState.Connected);
+        };
+
+        var outcome = await r.Build(modeStore: new MemoryConnectionMode()).ConnectAsync(A);
+
+        Assert.Equal(WizardOutcomeKind.CertificateRejected, outcome.Kind);
+        Assert.Equal("0x80090325", outcome.Failure!.Code);
+        Assert.True(reads < 3, $"мастер ждал новую попытку Windows: {reads} чтений журнала");
+    }
+
+    [Fact]
+    public void Journal_that_did_not_open_is_reported_as_unreadable_reference_not_as_missing_one()
+    {
+        var r = Healthy(ProfileTarget.AutoProfileName);
+        SharedAuto(r);
+
+        var outcome = r.Build(log: new UnavailableAttemptLog("database is locked"), modeStore: new MemoryConnectionMode()).DiagnoseUnstable(A);
+
+        Assert.Equal(ProfileComparison.ReferenceUnreadable, outcome.Observations!.ProfileComparison);
+        Assert.Equal(WizardOutcomeKind.NoRecommendation, outcome.Kind);
+        Assert.Contains("database is locked", outcome.JournalWarning);
+    }
+
+    [Fact]
+    public void Disable_with_legacy_personal_auto_profile()
+    {
+        // P1-1, сценарий 1: обновление с v0.1.1, в файле выбора auto, личный профиль auto без IdentityPrivacy.
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        var auto = DefaultTarget.ForMode(true);
+        r.Wlan.Profiles[auto.ProfileName] = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        var legacy = LegacyPersonalXml();
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = legacy;
+        var wizard = r.Build(modeStore: modes);
+
+        var result = wizard.SetAutoConnect(false);
+
+        Assert.True(result.Saved, result.Message);
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[auto.ProfileName]));
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+        // Меняется только connectionMode: остальной XML личного профиля не трогается. Эталон получен
+        // заменой одной строки в исходном XML, без кода под тестом.
+        Assert.Equal(1, CountOf(legacy, "<connectionMode>auto</connectionMode>"));
+        Assert.Equal(legacy.Replace("<connectionMode>auto</connectionMode>", "<connectionMode>manual</connectionMode>"),
+            r.Wlan.Profiles[ProfileTarget.UstuSsid]);
+        Assert.Equal(ProfileScope.CurrentUser, r.Wlan.Scopes[(A, ProfileTarget.UstuSsid)]);
+        Assert.False(modes.ReadAutoConnect());
+        Assert.False(wizard.ReadAutoConnect());
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+    }
+
+    [Fact]
+    public void Disable_with_stale_pin_in_shared_auto()
+    {
+        // P1-2, сценарий 2: новый сертификат импортирован, а в общем профиле остался старый отпечаток.
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        var auto = DefaultTarget.ForMode(true);
+        var stale = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Profiles[auto.ProfileName] = stale;
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        var store = new MemoryCertificateStore(NewCertificate()) { Current = NewCertificate() };
+        var wizard = r.Build(certificateStore: store, modeStore: modes);
+
+        var result = wizard.SetAutoConnect(false);
+
+        Assert.True(result.Saved, result.Message);
+        Assert.Equal(ProfileXmlEditor.WithConnectionMode(stale, automatic: false), r.Wlan.Profiles[auto.ProfileName]);
+        Assert.False(wizard.ReadAutoConnect());
+        Assert.False(modes.ReadAutoConnect());
+    }
+
+    [Fact]
+    public void Disable_when_shared_profile_is_read_only_reports_partial_result()
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        var auto = DefaultTarget.ForMode(true);
+        r.Wlan.Profiles[auto.ProfileName] = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = LegacyPersonalXml();
+        r.Wlan.DeniedScopes.Add(ProfileScope.AllUsers);
+        var wizard = r.Build(modeStore: modes);
+
+        var result = wizard.SetAutoConnect(false);
+
+        Assert.False(result.Saved);
+        Assert.Contains("не во всех профилях", result.Message);
+        Assert.Contains(auto.ProfileName, result.Message);
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+        Assert.Equal("auto", Mode(r.Wlan.Profiles[auto.ProfileName]));
+        Assert.True(wizard.ReadAutoConnect()); // Windows по-прежнему подключается автоматически
+    }
+
+    [Fact]
+    public void Enable_auto_with_legacy_personal_auto_profile_when_shared_exists()
+    {
+        // P1-2: общий профиль уже есть (например, его создал другой пользователь), личный v0.1.1 в режиме auto.
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        var auto = DefaultTarget.ForMode(true);
+        r.Wlan.Profiles[auto.ProfileName] = ProfileXmlBuilder.Build(auto with { AutoConnect = false });
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = LegacyPersonalXml();
+        var wizard = r.Build(modeStore: modes);
+
+        var result = wizard.SetAutoConnect(true);
+
+        Assert.True(result.Saved, result.Message);
+        Assert.Equal("auto", Mode(r.Wlan.Profiles[auto.ProfileName]));
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+        Assert.True(wizard.ReadAutoConnect());
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+    }
+
+    [Fact]
+    public void Enable_with_verified_personal_profile_in_auto_mode_creates_shared_and_demotes_personal()
+    {
+        // Личный профиль совпадает с целью во всём, кроме режима.
+        var r = Campus();
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = ProfileXmlBuilder.Build(DefaultTarget with { AutoConnect = true });
+        var wizard = r.Build(modeStore: new MemoryConnectionMode());
+
+        var result = wizard.SetAutoConnect(true);
+
+        Assert.True(result.Saved, result.Message);
+        Assert.Equal("auto", Mode(r.Wlan.Profiles[ProfileTarget.AutoProfileName]));
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+    }
+
+    [Fact]
+    public void Import_keeps_personal_manual_when_shared_auto_write_fails()
+    {
+        var r = Campus();
+        var auto = DefaultTarget.ForMode(true);
+        r.Wlan.Profiles[auto.ProfileName] = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = LegacyPersonalXml();
+        r.Wlan.DeniedScopes.Add(ProfileScope.AllUsers);
+        var cert = NewCertificate();
+
+        var result = r.Build(certificateStore: new MemoryCertificateStore(cert)).ImportCertificate("new.cer");
+
+        Assert.Equal(CertificateImportStatus.ProfilePending, result.Status);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[ProfileTarget.UstuSsid], cert.Target!).IsValid);
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+    }
+
+    [Fact]
+    public async Task Connect_in_auto_mode_after_v011_update_leaves_one_automatic_profile()
+    {
+        // Файл выбора v0.1.1 = auto, общего профиля нет, личный auto без IdentityPrivacy.
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        r.Wlan.Profiles[ProfileTarget.UstuSsid] = LegacyPersonalXml();
+        r.Wlan.OnConnect = () =>
+        {
+            r.ConnectOk(71);
+            r.Wlan.Connection = r.Wlan.Connection! with { ProfileName = ProfileTarget.AutoProfileName };
+        };
+        var wizard = r.Build(modeStore: modes);
+
+        var check = await wizard.CheckAsync();
+        Assert.Equal(ProfileTarget.AutoProfileName, check.Target!.ProfileName);
+        Assert.Contains(check.Notes, n => n.Contains("Личный профиль USTU_CORP тоже подключается автоматически", StringComparison.Ordinal));
+        var outcome = await wizard.ConnectAsync(A, expectedTarget: check.Target);
+
+        Assert.Equal(WizardOutcomeKind.Connected, outcome.Kind);
+        Assert.Equal("auto", Mode(r.Wlan.Profiles[ProfileTarget.AutoProfileName]));
+        Assert.Equal("manual", Mode(r.Wlan.Profiles[ProfileTarget.UstuSsid]));
+        Assert.Equal(ProfileTarget.AutoProfileName, r.Wlan.LastConnectedProfile);
+    }
+
+    [Fact]
+    public void Standard_user_cannot_enable_auto_and_keeps_personal_profile()
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        r.Wlan.Profiles[DefaultTarget.ProfileName] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.DeniedScopes.Add(ProfileScope.AllUsers);
+        var wizard = r.Build(modeStore: modes);
+
+        var result = wizard.SetAutoConnect(true);
+
+        Assert.False(result.Saved);
+        Assert.Contains(ProfileTarget.AutoProfileName, result.Message);
+        Assert.False(r.Wlan.Profiles.ContainsKey(ProfileTarget.AutoProfileName));
+        Assert.Equal(ProfileXmlBuilder.Build(DefaultTarget), r.Wlan.Profiles[DefaultTarget.ProfileName]);
+        Assert.False(modes.ReadAutoConnect());
+        Assert.False(wizard.ReadAutoConnect());
+    }
+
+    [Theory]
+    [InlineData("auto", false, true)]   // другой пользователь включил автоподключение, у этого файла нет
+    [InlineData("manual", true, false)] // файл устарел: Windows подключается вручную
+    [InlineData(null, true, true)]      // общего профиля нет: действует сохранённое намерение
+    public void Mode_is_read_from_windows_when_shared_profile_exists(string? sharedMode, bool fileChoice, bool expected)
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(fileChoice);
+        if (sharedMode is not null)
+        {
+            var auto = DefaultTarget.ForMode(true) with { AutoConnect = sharedMode == "auto" };
+            r.Wlan.Profiles[ProfileTarget.AutoProfileName] = ProfileXmlBuilder.Build(auto);
+            r.Wlan.Scopes[(A, ProfileTarget.AutoProfileName)] = ProfileScope.AllUsers;
+        }
+        Assert.Equal(expected, r.Build(modeStore: modes).ReadAutoConnect());
+    }
+
+    [Fact]
+    public void Mode_falls_back_to_saved_choice_when_wlan_is_unavailable()
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        r.Wlan.InterfacesError = WlanException.ServiceNotActive;
+        Assert.True(r.Build(modeStore: modes).ReadAutoConnect());
+    }
+
+    [Fact]
+    public void Import_updates_both_profiles_when_both_exist_and_keeps_their_modes()
+    {
+        var r = Campus();
+        var second = Guid.Parse("22222222-3333-4444-5555-666666666666");
+        r.Wlan.AdditionalAdapters.Add(new(second, "USB Wi-Fi", WlanInterfaceState.Disconnected));
+        var shared = DefaultTarget.ForMode(true) with { AutoConnect = false };
+        r.Wlan.Profiles[shared.ProfileName] = ProfileXmlBuilder.Build(shared);
+        r.Wlan.Scopes[(A, shared.ProfileName)] = ProfileScope.AllUsers;
+        r.Wlan.Profiles[DefaultTarget.ProfileName] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.AdditionalProfiles[second] = new() { [DefaultTarget.ProfileName] = ProfileXmlBuilder.Build(DefaultTarget) };
+        var cert = NewCertificate();
+        var w = r.Build(certificateStore: new MemoryCertificateStore(cert));
+
+        var result = w.ImportCertificate("new.cer");
+
+        Assert.Equal(CertificateImportStatus.ProfileUpdated, result.Status);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[shared.ProfileName], cert.Target!.ForMode(true) with { AutoConnect = false }).IsValid);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], cert.Target!).IsValid);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.AdditionalProfiles[second][DefaultTarget.ProfileName], cert.Target!).IsValid);
+        Assert.False(r.Wlan.AdditionalProfiles[second].ContainsKey(shared.ProfileName)); // отсутствующий не создаётся
+        Assert.Equal(ProfileScope.AllUsers, r.Wlan.Scopes[(A, shared.ProfileName)]);
+        Assert.Equal(0, r.Wlan.ConnectCalls);
+
+        // Импорт задаёт эталон каждому профилю под его именем и адаптером: диагностика через любой из них
+        // видит совпадение, а не «изменён» или «нет эталона».
+        r.Wlan.Connection = new("USTU_CORP", shared.ProfileName, 83, WlanInterfaceState.Connected);
+        r.Wlan.AdditionalConnections[second] = new("USTU_CORP", DefaultTarget.ProfileName, 83, WlanInterfaceState.Connected);
+        Assert.Equal(ProfileComparison.Matches, w.DiagnoseUnstable(A).Observations!.ProfileComparison);
+        Assert.Equal(ProfileComparison.Matches, w.DiagnoseUnstable(second).Observations!.ProfileComparison);
+        r.Wlan.Connection = new("USTU_CORP", DefaultTarget.ProfileName, 83, WlanInterfaceState.Connected);
+        Assert.Equal(ProfileComparison.Matches, w.DiagnoseUnstable(A).Observations!.ProfileComparison);
+    }
+
+    [Fact]
+    public void Import_with_read_only_shared_profile_updates_personal_and_reports_partial_result()
+    {
+        var r = Campus();
+        var auto = DefaultTarget.ForMode(true);
+        r.Wlan.Profiles[auto.ProfileName] = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        r.Wlan.Profiles[DefaultTarget.ProfileName] = ProfileXmlBuilder.Build(DefaultTarget);
+        r.Wlan.DeniedScopes.Add(ProfileScope.AllUsers);
+        var cert = NewCertificate();
+        var store = new MemoryCertificateStore(cert);
+
+        var result = r.Build(certificateStore: store).ImportCertificate("new.cer");
+
+        Assert.Equal(CertificateImportStatus.ProfilePending, result.Status);
+        Assert.Contains("обновлены не все", result.Message);
+        Assert.Contains(result.Notes!, n => n.Contains(auto.ProfileName));
+        Assert.Equal(cert.Target, store.Current.Target); // сертификат сохранён
+        Assert.Equal(ProfileXmlBuilder.Build(auto), r.Wlan.Profiles[auto.ProfileName]);
+        // Личный профиль обновлён и остался ручным: рядом общий auto.
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], cert.Target!).IsValid);
+    }
+
+    [Fact]
+    public void Import_does_not_overwrite_shared_profile_with_unknown_pin()
+    {
+        var r = Campus();
+        var foreign = ProfileTarget.UstuCorp("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").ForMode(true);
+        var xml = ProfileXmlBuilder.Build(foreign);
+        r.Wlan.Profiles[foreign.ProfileName] = xml;
+        r.Wlan.Scopes[(A, foreign.ProfileName)] = ProfileScope.AllUsers;
+        var cert = NewCertificate();
+
+        var result = r.Build(certificateStore: new MemoryCertificateStore(cert)).ImportCertificate("new.cer");
+
+        Assert.Equal(CertificateImportStatus.ProfilePending, result.Status);
+        Assert.Equal(xml, r.Wlan.Profiles[foreign.ProfileName]);
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+    }
+
+    [Fact]
+    public void Import_replaces_shared_profile_with_a_pin_this_user_replaced_before()
+    {
+        var r = Campus();
+        const string previous = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        var old = ProfileTarget.UstuCorp(previous).ForMode(true);
+        r.Wlan.Profiles[old.ProfileName] = ProfileXmlBuilder.Build(old);
+        r.Wlan.Scopes[(A, old.ProfileName)] = ProfileScope.AllUsers;
+        var cert = NewCertificate() with { ReplaceablePins = [previous] };
+
+        var result = r.Build(certificateStore: new MemoryCertificateStore(cert)).ImportCertificate("new.cer");
+
+        Assert.Equal(CertificateImportStatus.ProfileUpdated, result.Status);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[old.ProfileName], cert.Target!.ForMode(true)).IsValid);
+    }
+
+    [Fact]
+    public void Import_without_any_wizard_profile_reports_no_profile()
+    {
+        var r = Campus();
+        var result = r.Build(certificateStore: new MemoryCertificateStore(NewCertificate())).ImportCertificate("new.cer");
+        Assert.Equal(CertificateImportStatus.NoProfile, result.Status);
+        Assert.Equal(0, r.Wlan.SetProfileCalls);
+    }
+
+    [Fact]
+    public void Shared_profile_write_denied_keeps_the_automatic_choice_and_warns()
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        var auto = DefaultTarget.ForMode(true);
+        var xml = ProfileXmlBuilder.Build(auto);
+        r.Wlan.Profiles[auto.ProfileName] = xml;
+        r.Wlan.Scopes[(A, auto.ProfileName)] = ProfileScope.AllUsers;
+        r.Wlan.FailWithCode = WlanException.AccessDenied;
+        var wizard = r.Build(modeStore: modes);
+        var result = wizard.SetAutoConnect(false);
+        Assert.False(result.Saved);
+        // Выбор пользователя записан, но Windows по-прежнему подключается автоматически: мастер показывает режим Windows.
+        Assert.False(modes.ReadAutoConnect());
+        Assert.True(wizard.ReadAutoConnect());
+        Assert.Contains("не во всех профилях", result.Message);
+        Assert.Contains(auto.ProfileName, result.Message);
+        Assert.Equal(xml, r.Wlan.Profiles[auto.ProfileName]);
+    }
+
+    [Fact]
+    public async Task Explicit_start_uses_the_shared_name_for_automatic_mode()
+    {
+        var r = Campus();
+        var modes = new MemoryConnectionMode();
+        modes.SaveAutoConnect(true);
+        var wizard = r.Build(modeStore: modes);
+        r.Wlan.OnConnect = () =>
+        {
+            r.ConnectOk(71);
+            r.Wlan.Connection = r.Wlan.Connection! with { ProfileName = ProfileTarget.AutoProfileName };
+        };
+        var check = await wizard.CheckAsync();
+        var result = await wizard.ConnectAsync(A, expectedTarget: check.Target);
+        Assert.Equal(WizardOutcomeKind.Connected, result.Kind);
+        Assert.Equal(ProfileTarget.AutoProfileName, r.Wlan.LastConnectedProfile);
+        Assert.Equal([ProfileScope.AllUsers, ProfileScope.AllUsers], r.Wlan.Writes);
     }
 
     [Fact]
@@ -189,14 +1183,19 @@ public class WizardTests
         Assert.True(check.Target!.AutoConnect);
         var progress = new SyncProgress(step =>
         {
-            if (step.Step == ConnectStep.ProfileReady) r.ConnectOk(71);
+            if (step.Step == ConnectStep.ProfileReady)
+            {
+                r.ConnectOk(71);
+                r.Wlan.Connection = r.Wlan.Connection! with { ProfileName = ProfileTarget.AutoProfileName };
+            }
         });
 
         var result = await wizard.ConnectAsync(A, progress, expectedTarget: check.Target);
 
         Assert.Equal(WizardOutcomeKind.Connected, result.Kind);
         Assert.Equal(0, r.Wlan.ConnectCalls);
-        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[DefaultTarget.ProfileName], check.Target).IsValid);
+        Assert.True(ProfileVerifier.Verify(r.Wlan.Profiles[ProfileTarget.AutoProfileName], check.Target).IsValid);
+        Assert.False(r.Wlan.Profiles.ContainsKey(DefaultTarget.ProfileName));
     }
 
     [Fact]
@@ -303,6 +1302,7 @@ public class WizardTests
     public async Task Import_keeps_verified_certificate_if_windows_rejects_profile_write()
     {
         var r = Campus();
+        r.Wlan.Profiles[DefaultTarget.ProfileName] = ProfileXmlBuilder.Build(DefaultTarget);
         r.Wlan.FailWithCode = WlanException.AlreadyExists;
         var cert = NewCertificate();
         var store = new MemoryCertificateStore(cert);
@@ -570,8 +1570,7 @@ public class WizardTests
 
     private sealed class StaticObservations(ObservationReport report) : IObservationCollector
     {
-        public ObservationReport Collect(Guid interfaceId, string ssid, string profileName, string? lastVerifiedProfileVersion,
-            DateTimeOffset? failureSince = null) => report;
+        public ObservationReport Collect(Guid interfaceId, string ssid, ProfileReference profile, DateTimeOffset? failureSince = null) => report;
     }
 
     private sealed class UnexpectedDiagnosisEngine : IDiagnosisEngine
@@ -996,7 +1995,8 @@ public class WizardTests
         Assert.Equal(ProfileState.Absent, check.Profile!.State);
         Assert.Contains(check.Items, i => i.Label == "Адаптер Wi-Fi" && i.Value == "USB Wi-Fi");
         Assert.Contains(check.Items, i => i.Label == "Сеть USTU_CORP" && i.Value == "видна, сигнал 68 %" && i.State == CheckState.Ok);
-        Assert.Equal([second], r.Wlan.ProfileReadAdapters);
+        // Профиль сети читается только на выбранном адаптере; режим общего профиля Windows читается на всех.
+        Assert.Equal([second], r.Wlan.ProfileReads.Where(x => x.Name == DefaultTarget.ProfileName).Select(x => x.Adapter));
 
         var outcome = await wizard.ConnectAsync(check.Adapter.Id, expectedTarget: check.Target);
 

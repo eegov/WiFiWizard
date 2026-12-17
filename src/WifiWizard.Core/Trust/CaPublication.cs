@@ -35,7 +35,9 @@ public static class CaPublicationCheck
     {
         byte[] data;
         try { data = await source.FetchAsync(ct).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidDataException)
+        // Отмена вызывающим (закрыто окно, новая проверка) пробрасывается; таймаут и ошибки сети дают Unavailable.
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or TimeoutException
+            || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             return new(CaPublicationStatus.Unavailable, "Сайт УлГТУ недоступен, мастер работает по встроенному сертификату УЦ.");
         }
@@ -68,18 +70,31 @@ public static class CaPublicationCheck
 
 /// <summary>
 /// Загрузка PEM с фиксированного адреса сайта УлГТУ. HTTPS проверяется штатно (имя и цепочка),
-/// адрес не настраивается, таймаут короткий, размер ответа ограничен.
+/// адрес не настраивается, размер ответа ограничен. Таймаут общий на запрос и чтение тела:
+/// HttpClient.Timeout при ResponseHeadersRead покрывает только получение заголовков.
 /// </summary>
-public sealed class HttpCaPublicationSource(HttpMessageHandler? handler = null) : ICaPublicationSource
+public sealed class HttpCaPublicationSource(HttpMessageHandler? handler = null, TimeSpan? timeout = null) : ICaPublicationSource
 {
     public static readonly Uri Address = new("https://ctc.ulstu.ru/main?cmd=file&object=36");
     public static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
     private const int MaxBytes = 64 * 1024;
+    private readonly TimeSpan _timeout = timeout ?? Timeout;
 
     public async Task<byte[]> FetchAsync(CancellationToken ct)
     {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(_timeout);
+        try { return await FetchCoreAsync(deadline.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new TimeoutException($"Сайт УлГТУ не ответил за {_timeout.TotalSeconds:0} с.");
+        }
+    }
+
+    private async Task<byte[]> FetchCoreAsync(CancellationToken ct)
+    {
         using var http = handler is null ? new HttpClient() : new HttpClient(handler, disposeHandler: false);
-        http.Timeout = Timeout;
+        http.Timeout = System.Threading.Timeout.InfiniteTimeSpan; // срок задаёт токен выше
         using var resp = await http.GetAsync(Address, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         resp.EnsureSuccessStatusCode();
         await using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);

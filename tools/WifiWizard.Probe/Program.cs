@@ -31,7 +31,7 @@ foreach (var i in interfaces)
     });
 
     var collector = new ObservationCollector(wlan, new WlanEventLogSource(), new IpConfigProbe(), TimeProvider.System);
-    var r = collector.Collect(i.Id, ProfileTarget.UstuSsid, profileName, null);
+    var r = collector.Collect(i.Id, ProfileTarget.UstuSsid, new ProfileReference(profileName, null));
     Console.WriteLine($"  Наблюдения: {r.Observations}");
     Console.WriteLine($"  Отказ: {r.Failure?.Description ?? "нет"}");
     foreach (var note in r.Notes) Console.WriteLine($"  Примечание: {note}");

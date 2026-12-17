@@ -12,4 +12,8 @@
     <EmbeddedResource Include="Trust\ustu-corp-server-20261208.cer" LogicalName="ustu-corp-server.cer" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="WifiWizard.Core.Tests" />
+  </ItemGroup>
+
 </Project>

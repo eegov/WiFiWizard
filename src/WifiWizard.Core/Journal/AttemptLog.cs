@@ -22,8 +22,9 @@ public enum AttemptResult
 /// <summary>
 /// Запись попытки (ER: ConnectionAttempt с Observation, RuleActivation, Recommendation).
 /// Логины, пароли и содержимое обмена PAP сюда не попадают (ТЗ п. 4.5).
-/// ProfileVersion задаётся, только если профиль прошёл сверку перед попыткой: по нему
-/// определяется «профиль изменён после последней сверки».
+/// ProfileVersion задаётся, только если профиль ProfileName прошёл сверку: мастер записал и проверил его,
+/// перевёл проверенный профиль в ручной режим или диагностика нашла его совпадающим с эталоном.
+/// Последняя такая версия по SSID, адаптеру и имени служит эталоном для «профиль изменён после сверки».
 /// </summary>
 public sealed record AttemptRecord(
     DateTimeOffset StartedAt,
@@ -35,7 +36,8 @@ public sealed record AttemptRecord(
     string? FailureCode,
     string? FailureDescription = null,
     ObservationSet? Observations = null,
-    DiagnosisResult? Diagnosis = null);
+    DiagnosisResult? Diagnosis = null,
+    string? ProfileName = null);
 
 public sealed record LoggedObservation(string FeatureCode, string? Value, bool IsKnown)
 {
@@ -56,7 +58,9 @@ public sealed record LoggedAttempt(
     string? FailureDescription,
     IReadOnlyList<LoggedObservation> Observations,
     IReadOnlyList<LoggedActivation> Activations,
-    IReadOnlyList<LoggedRecommendation> Recommendations);
+    IReadOnlyList<LoggedRecommendation> Recommendations,
+    string? ProfileName = null,
+    ProfileComparison? ProfileComparison = null);
 
 /// <summary>Локальный журнал (компонентная диаграмма ЛР 2).</summary>
 public interface IAttemptLog
@@ -66,8 +70,11 @@ public interface IAttemptLog
     /// <summary>Последние записи, новые первыми. Верхняя граница фиксирует срез на время просмотра.</summary>
     IReadOnlyList<LoggedAttempt> Recent(int count, int offset = 0, long? throughId = null);
 
-    /// <summary>Версия профиля при последней успешной сверке для сети и адаптера.</summary>
-    string? LastVerifiedProfileVersion(string ssid, Guid adapterId);
+    /// <summary>
+    /// Эталон: последняя проверенная версия профиля с этим именем для сети и адаптера, null, если её нет.
+    /// Записи без имени профиля (журнал до v0.2.0) эталоном не считаются.
+    /// </summary>
+    string? LastVerifiedProfileVersion(string ssid, Guid adapterId, string profileName);
 }
 
 /// <summary>Журнал не открылся при запуске: мастер продолжает работу, но попытки не сохраняются.</summary>
@@ -79,5 +86,5 @@ public sealed class UnavailableAttemptLog(string? reason = null) : IAttemptLog
 
     public IReadOnlyList<LoggedAttempt> Recent(int count, int offset = 0, long? throughId = null) => [];
 
-    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId) => null;
+    public string? LastVerifiedProfileVersion(string ssid, Guid adapterId, string profileName) => null;
 }

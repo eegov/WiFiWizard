@@ -112,6 +112,53 @@ public class CaPublicationTests
         Assert.Equal(CaPublicationStatus.Unavailable, r.Status);
     }
 
+    /// <summary>Заголовки пришли сразу, а тело не приходит, пока чтение не отменят.</summary>
+    private sealed class StallingStream : Stream
+    {
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+        {
+            await Task.Delay(System.Threading.Timeout.Infinite, ct);
+            return 0;
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+            ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private static StubHandler Stalling() =>
+        new(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new StallingStream()) });
+
+    [Fact]
+    public async Task Stalled_response_body_times_out_and_falls_back()
+    {
+        using var a = Anchor();
+        var source = new HttpCaPublicationSource(Stalling(), TimeSpan.FromMilliseconds(200));
+        var check = CaPublicationCheck.CheckAsync(source, a);
+        var finished = await Task.WhenAny(check, Task.Delay(TimeSpan.FromSeconds(10)));
+        Assert.Same(check, finished);
+        Assert.Equal(CaPublicationStatus.Unavailable, (await check).Status);
+    }
+
+    [Fact]
+    public async Task Cancellation_by_caller_is_not_reported_as_unavailable_site()
+    {
+        using var a = Anchor();
+        using var cts = new CancellationTokenSource();
+        var source = new HttpCaPublicationSource(Stalling(), TimeSpan.FromMinutes(5));
+        var check = CaPublicationCheck.CheckAsync(source, a, cts.Token);
+        cts.CancelAfter(100);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => check);
+    }
+
     [Fact]
     public async Task Oversized_response_falls_back()
     {

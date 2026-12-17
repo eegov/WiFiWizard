@@ -1,4 +1,8 @@
+using WifiWizard.Core.Profile;
+
 namespace WifiWizard.Core.Wlan;
+
+public sealed record InstalledProfile(string Xml, ProfileScope Scope);
 
 public enum WlanInterfaceState { NotReady, Connected, AdHocNetworkFormed, Disconnecting, Disconnected, Associating, Discovering, Authenticating, Unknown }
 
@@ -23,10 +27,12 @@ public sealed class WlanException(string operation, int code) : Exception(Descri
 
     public static string Describe(string operation, int code) => code switch
     {
+        AccessDenied when operation == "WlanGetProfile" => "Нет доступа к чтению профиля Wi-Fi. Проверьте разрешения Windows на этот профиль.",
+        AccessDenied when operation.StartsWith("WlanSetProfile", StringComparison.Ordinal) => "Нет доступа к записи профиля Wi-Fi. Проверьте права на изменение профилей сети.",
         AccessDenied => $"{operation}: нет доступа к сведениям Wi-Fi. В Windows 11 включите «Службы определения местоположения» (Параметры → Конфиденциальность и защита → Расположение) и разрешите их классическим приложениям.",
         ServiceNotActive => $"{operation}: служба автонастройки WLAN не запущена.",
         NotFound => $"{operation}: объект не найден.",
-        AlreadyExists => $"{operation}: в Windows уже есть профиль с этим именем для всех пользователей, и заменить его профилем текущего пользователя нельзя. Удалите его в параметрах Wi-Fi («Забыть») и запустите мастер снова.",
+        AlreadyExists => $"{operation}: имя уже занято. Проверьте личные профили и профили для всех пользователей.",
         _ => $"{operation}: ошибка Windows {code}.",
     };
 }
@@ -45,10 +51,10 @@ public interface IWlanApi
     IReadOnlyList<WlanNetworkInfo> GetVisibleNetworks(Guid interfaceId);
 
     /// <summary>XML профиля или null, если профиля нет.</summary>
-    string? GetProfileXml(Guid interfaceId, string profileName);
+    InstalledProfile? GetProfile(Guid interfaceId, string profileName);
 
     /// <summary>Записать профиль (с заменой одноимённого). Меняет систему.</summary>
-    void SetProfile(Guid interfaceId, string profileXml);
+    void SetProfile(Guid interfaceId, string profileXml, ProfileScope scope, bool overwrite);
 
     /// <summary>Запустить подключение по профилю. Меняет систему.</summary>
     void Connect(Guid interfaceId, string profileName);

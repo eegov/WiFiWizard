@@ -5,6 +5,7 @@ using System.Windows;
 using Microsoft.Win32;
 using WifiWizard.Core.Diagnosis;
 using WifiWizard.Core.Journal;
+using WifiWizard.Core.Profile;
 using WifiWizard.Core.Wizard;
 
 namespace WifiWizard.App;
@@ -26,22 +27,41 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
         ShowWelcome();
     }
 
-    private void ShowWelcome(string? modeMessage = null, bool modeWarning = false)
+    /// <summary>Режим читается из Windows (профиль USTU_CORP-Auto), поэтому вне UI-потока.</summary>
+    private async void ShowWelcome(string? modeMessage = null, bool modeWarning = false)
     {
-        try { Show(Screens.Welcome(this, wizard.ReadAutoConnect(), modeMessage, modeWarning)); }
+        var gen = _generation;
+        try
+        {
+            var auto = await Task.Run(wizard.ReadAutoConnect);
+            if (gen == _generation) Show(Screens.Welcome(this, auto, modeMessage, modeWarning));
+        }
         catch (InvalidDataException ex)
         {
-            Show(Screens.Welcome(this, null, modeMessage ?? ex.Message, modeWarning: true, resetMode: true));
+            if (gen == _generation) Show(Screens.Welcome(this, null, modeMessage ?? ex.Message, modeWarning: true, resetMode: true));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            Show(Screens.Welcome(this, null, "Не удалось прочитать режим подключения. " + ex.Message, modeWarning: true));
+            if (gen == _generation) Show(Screens.Welcome(this, null, "Не удалось прочитать режим подключения. " + ex.Message, modeWarning: true));
         }
     }
 
     public async void SetAutoConnect(bool enabled)
     {
         if (IsConnectionModeChangeInProgress || IsImportInProgress) return;
+        var owner = Window.GetWindow(shell);
+        var question = enabled
+            ? "Включить автоподключение к USTU_CORP для всех пользователей компьютера?"
+            : "Отключить автоподключение к USTU_CORP для всех пользователей компьютера?";
+        var details = enabled
+            ? $"Профиль {ProfileTarget.AutoProfileName} будет общим. Если у вас есть личный профиль USTU_CORP, он перейдёт в ручной режим, чтобы Windows не выбирала между двумя профилями. Каждый пользователь вводит свои данные в окне Windows. Мастер пароль не получает."
+            : $"Если общий профиль {ProfileTarget.AutoProfileName} уже есть, он перейдёт в ручной режим. Для подключения через мастер будет использоваться ваш личный профиль USTU_CORP.";
+        if (owner is null || MessageBox.Show(owner, question + "\n\n" + details, "Автоподключение к USTU_CORP",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+        {
+            ShowWelcome();
+            return;
+        }
         IsConnectionModeChangeInProgress = true;
         _check = null;
         var gen = ++_generation;
@@ -49,7 +69,7 @@ public sealed class WizardPresenter(AquariumShell shell, ConnectionWizard wizard
         {
             Show(Screens.SavingConnectionMode());
             var result = await Task.Run(() => wizard.SetAutoConnect(enabled));
-            if (gen == _generation) ShowWelcome(result.Message, modeWarning: !result.Saved);
+            if (gen == _generation) ShowWelcome(result.Message, modeWarning: !result.Saved || result.HasWarning);
         }
         catch (Exception ex)
         {

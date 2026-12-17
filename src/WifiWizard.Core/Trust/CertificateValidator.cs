@@ -9,6 +9,9 @@ public sealed record CertificateCheck(string Thumbprint, DateTime NotAfter, IRea
 {
     /// <summary>Сертификат можно закрепить в профиле.</summary>
     public bool IsValid => Problems.Count == 0;
+
+    /// <summary>Начало срока действия: по нему выбирается действующий сертификат из встроенного и импортированного.</summary>
+    public DateTime? NotBefore { get; init; }
 }
 
 /// <summary>
@@ -43,9 +46,14 @@ public static class CertificateValidator
             var root = chain.ChainElements.Count > 0 ? chain.ChainElements[^1].Certificate : null;
             if (!built)
             {
+                // Истёкший срок самого сервера уже сообщён выше. Истёкший УЦ сообщается здесь.
+                var issuerExpired = chain.ChainElements.Skip(1)
+                    .Any(e => e.ChainElementStatus.Any(st => st.Status == X509ChainStatusFlags.NotTimeValid));
                 var statuses = chain.ChainStatus.Select(s => s.Status)
+                    .Where(s => issuerExpired || s != X509ChainStatusFlags.NotTimeValid)
                     .Distinct().ToList();
-                problems.Add("Цепочка до УЦ УлГТУ не построена: " + string.Join(", ", statuses) + ".");
+                if (statuses.Count > 0 || problems.Count == 0)
+                    problems.Add("Цепочка до УЦ УлГТУ не построена: " + string.Join(", ", statuses.DefaultIfEmpty(X509ChainStatusFlags.NotTimeValid)) + ".");
             }
             if (root is null || !root.RawData.AsSpan().SequenceEqual(anchor.RawData))
                 problems.Add("Сертификат выдан не УЦ УлГТУ.");
@@ -61,7 +69,7 @@ public static class CertificateValidator
         if (!dns.Any(d => string.Equals(d, dnsName, StringComparison.OrdinalIgnoreCase)))
             problems.Add($"В расширении SAN нет точного имени {dnsName} (есть: {(dns.Count == 0 ? "нет DNS-записей" : string.Join(", ", dns))}).");
 
-        return new(thumbprint, server.NotAfter, problems);
+        return new(thumbprint, server.NotAfter, problems) { NotBefore = server.NotBefore };
     }
 }
 
@@ -70,6 +78,12 @@ public static class TrustAnchor
 {
     /// <summary>Отпечаток, проверенный в кампусе 8 декабря 2026 г. (wifi-development-notes.md).</summary>
     public const string ConfirmedServerThumbprint = "73D0BD937B246218D097D693B2954EE1FDB1919A";
+
+    /// <summary>
+    /// Встроенные сертификаты прошлых версий мастера. Им не доверяют: профиль с таким отпечатком
+    /// разрешено только заменить действующим. При смене встроенного сертификата добавьте сюда прежний отпечаток.
+    /// </summary>
+    public static readonly IReadOnlyList<string> RetiredServerThumbprints = [];
 
     public static X509Certificate2 LoadUstuCa() =>
         X509Certificate2.CreateFromPem(ReadText("ustu-wifi-ca.pem"));
